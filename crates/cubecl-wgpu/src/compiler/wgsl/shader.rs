@@ -4,8 +4,7 @@ use cubecl_core::prelude::Visibility;
 use cubecl_ir::{
     AddressSpace, CanMaterialize, GlobalState, Pure,
     attributes::{
-        ATTR_BUFFER_BINDING, ATTR_BUFFER_IO, BufferBindingAttr, BufferIOAttr, EntrypointInterface,
-        FuncInterface,
+        ATTR_BUFFER_BINDING, BufferBindingAttr, BufferIOAttr, EntrypointInterface, FuncInterface,
     },
     dialect::{BlockPtrExt, memory::AddressSpaceAttr},
     ident,
@@ -110,22 +109,13 @@ pub fn rewrite_args(ctx: &mut Context, func: FuncOp) -> Vec<Visibility> {
             };
             *binding
         };
-        let mut io = {
-            let Some(io) = func.get_arg_attr::<BufferIOAttr>(ctx, i, &ATTR_BUFFER_IO) else {
-                panic!("Should have visibility or builtin annotation")
-            };
-            *io
-        };
-
-        if !cubecl_server::memory_management::EXCLUSIVE_MEMORY_ONLY {
-            io = BufferIOAttr::ReadWrite;
-        }
-
-        if io.is_writable() {
-            buffers.insert(0, Visibility::ReadWrite);
-        } else {
-            buffers.insert(0, Visibility::Read);
-        }
+        // wgpu and WebGPU refuse a dispatch that binds one buffer read-only and writable, and two
+        // bindings of a launch may view one buffer: two allocations of a shared page, or two parts
+        // of one allocation, which memory that is exclusive to an allocation does not prevent.
+        // What the kernel does with this argument says nothing about the other, so every binding
+        // is read-write.
+        let io = BufferIOAttr::ReadWrite;
+        buffers.insert(0, Visibility::ReadWrite);
 
         let value_ty = arg.get_type(ctx).unwrap_ptr(ctx);
         let var = GlobalVariableOp::new(

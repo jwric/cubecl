@@ -13,19 +13,7 @@ pub fn bindings(
     repr: &<WgslCompiler as Compiler>::Representation,
     metadata: MetadataLayout,
 ) -> (Vec<Visibility>, usize) {
-    let mut bindings = repr
-        .buffers
-        .iter()
-        .map(|vis| {
-            // When slices are shared, it needs to be read-write if ANY of the slices is read-write,
-            // and since we can't be sure, we'll assume everything is read-write.
-            if cubecl_server::memory_management::EXCLUSIVE_MEMORY_ONLY {
-                *vis
-            } else {
-                Visibility::ReadWrite
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut bindings = repr.buffers.clone();
     if metadata != MetadataLayout::Absent {
         bindings.push(Visibility::Read);
     }
