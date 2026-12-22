@@ -12,6 +12,10 @@
 //! services when the main thread exits, which is how a process ends when `main` returns or
 //! calls [`std::process::exit`]. An exit handler covers an exit from another thread and the
 //! other platforms, ahead of whatever teardown was registered before it.
+//!
+//! A close leaks its service, unless the service asks to be
+//! [dropped](crate::device::DeviceService::drops_at_exit) and the close is the guard's: past
+//! it, part of the runtime the drop calls may be gone.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,7 +28,7 @@ pub(crate) fn is_exiting() -> bool {
 }
 
 #[cfg(multi_threading)]
-pub(crate) use handler::{close_at_exit, forget_device};
+pub(crate) use handler::{ExitStage, close_at_exit, forget_device};
 
 #[cfg(multi_threading)]
 mod handler {
@@ -36,9 +40,18 @@ mod handler {
     use core::time::Duration;
     use std::time::Instant;
 
-    /// The close of a service type: closes it on a device, waiting up to the given time for its
-    /// runner.
-    type Close = fn(DeviceId, Duration) -> Result<(), ServiceCloseError>;
+    /// How far the exit is when it closes a service.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum ExitStage {
+        /// Ahead of every exit handler: no library has torn itself down.
+        BeforeTeardown,
+        /// Among the exit handlers: a library that registered its teardown last has run it.
+        DuringTeardown,
+    }
+
+    /// The close of a service type: closes it on a device at a stage of the exit, waiting up to
+    /// the given time for its runner.
+    type Close = fn(DeviceId, ExitStage, Duration) -> Result<(), ServiceCloseError>;
 
     /// A service to close at exit: where it runs, and the close of its type.
     #[derive(Debug)]
@@ -71,7 +84,8 @@ mod handler {
         // list the exit takes, or the exit has started and this one closes itself.
         if EXITING.load(Ordering::Acquire) {
             drop(services);
-            close_service(device_id, close, EXIT_CLOSE_TIMEOUT);
+            let stage = ExitStage::DuringTeardown;
+            close_service(device_id, close, stage, EXIT_CLOSE_TIMEOUT);
             return;
         }
         let known = services
@@ -124,13 +138,13 @@ mod handler {
 
     #[cfg(not(miri))]
     extern "C" fn close_on_exit() {
-        close_services();
+        close_services(ExitStage::DuringTeardown);
     }
 
     /// No service starts from here on, and every one that asked is closed, all within
     /// [`EXIT_CLOSE_TIMEOUT`]. The list is taken, so whichever of the guard and the handler runs
     /// second finds nothing to close.
-    fn close_services() {
+    fn close_services(stage: ExitStage) {
         let services = {
             let mut services = SERVICES.lock();
             EXITING.store(true, Ordering::Release);
@@ -139,13 +153,13 @@ mod handler {
         let deadline = Instant::now() + EXIT_CLOSE_TIMEOUT;
         for service in services {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            close_service(service.device_id, service.close, remaining);
+            close_service(service.device_id, service.close, stage, remaining);
         }
     }
 
     /// Closes one service with `close`, logging a close that failed or ran out of time.
-    fn close_service(device_id: DeviceId, close: Close, timeout: Duration) {
-        if let Err(error) = close(device_id, timeout) {
+    fn close_service(device_id: DeviceId, close: Close, stage: ExitStage, timeout: Duration) {
+        if let Err(error) = close(device_id, stage, timeout) {
             log::warn!("a service on device {device_id:?} was not closed before exit: {error:?}");
         }
     }
@@ -159,7 +173,7 @@ mod handler {
 
         impl Drop for ExitGuard {
             fn drop(&mut self) {
-                super::close_services();
+                super::close_services(super::ExitStage::BeforeTeardown);
             }
         }
 

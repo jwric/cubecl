@@ -696,7 +696,7 @@ pub(crate) fn shutdown_device(device_id: DeviceId) {
 enum Release {
     /// Drops it, freeing what it holds.
     Drop,
-    /// Leaks it. The process is exiting and frees everything anyway, while a drop would run the
+    /// Leaks it. The process is exiting and frees everything anyway, while a drop could run the
     /// runtime's teardown as its libraries are being torn down too.
     Leak,
     /// Drops it and frees its place, so the next handle starts it anew.
@@ -718,13 +718,22 @@ impl Release {
 }
 
 /// Closes `S` on `device_id` as the process exits, waiting up to `timeout` for its runner: the
-/// work queued ahead of the close runs, later calls are refused, and the service is leaked
-/// rather than dropped.
+/// work queued ahead of the close runs, later calls are refused, and the service is leaked,
+/// unless it [asks to be dropped](DeviceService::drops_at_exit) and no library has torn itself
+/// down yet.
+#[cfg(multi_threading)]
 fn close_at_exit<S: DeviceService>(
     device_id: DeviceId,
+    stage: exit::ExitStage,
     timeout: Duration,
 ) -> Result<(), ServiceCloseError> {
-    close_service_of::<S>(device_id, Release::Leak, timeout)
+    let release = match (stage, S::drops_at_exit()) {
+        (exit::ExitStage::BeforeTeardown, true) => Release::Drop,
+        (exit::ExitStage::BeforeTeardown, false) | (exit::ExitStage::DuringTeardown, _) => {
+            Release::Leak
+        }
+    };
+    close_service_of::<S>(device_id, release, timeout)
 }
 
 fn close_service_of<S: DeviceService>(

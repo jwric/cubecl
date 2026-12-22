@@ -7,7 +7,8 @@ mod _impl {
     pub struct WgpuPoll {
         active_handle: std::sync::Arc<()>,
         cancel_sender: std::sync::mpsc::Sender<()>,
-        poll_thread: JoinHandle<()>,
+        /// Taken only by the drop, which joins it.
+        poll_thread: Option<JoinHandle<()>>,
     }
 
     impl WgpuPoll {
@@ -41,23 +42,41 @@ mod _impl {
             Self {
                 active_handle,
                 cancel_sender,
-                poll_thread,
+                poll_thread: Some(poll_thread),
             }
         }
+
         /// Get a handle, as long as it's alive the polling will be active.
+        ///
+        /// Only a callback of submitted work may hold it, since the drop waits for every handle:
+        /// a future would keep it for as long as its caller leaves it unawaited.
         pub fn start_polling(&self) -> std::sync::Arc<()> {
             let handle = self.active_handle.clone();
-            self.poll_thread.thread().unpark();
+            self.unpark();
             handle
+        }
+
+        fn unpark(&self) {
+            if let Some(poll_thread) = &self.poll_thread {
+                poll_thread.thread().unpark();
+            }
         }
     }
 
     impl Drop for WgpuPoll {
+        /// Waits for the thread, which holds the device: the device's last owner destroys it, so
+        /// a thread left to end on its own could still be doing that after a release returned, or
+        /// as the process exits. The wait is over once the submitted work is done or the device
+        /// is lost.
         fn drop(&mut self) {
-            self.cancel_sender
-                .send(())
-                .expect("Failed to shutdown polling thread.");
-            self.poll_thread.thread().unpark();
+            // Refused by a thread that already ended, on a panic the join reports.
+            let _ = self.cancel_sender.send(());
+            self.unpark();
+            if let Some(poll_thread) = self.poll_thread.take()
+                && poll_thread.join().is_err()
+            {
+                log::warn!("wgpu: the polling thread panicked");
+            }
         }
     }
 }

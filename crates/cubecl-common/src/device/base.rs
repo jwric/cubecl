@@ -67,6 +67,22 @@ pub trait DeviceService: Send + 'static {
     {
         DeviceServiceStage::Downstream
     }
+
+    /// Whether the service is dropped as the process exits, rather than leaked.
+    ///
+    /// Leaked by default: the process frees everything anyway, and a runtime's teardown only
+    /// delays the exit. A service is dropped when its driver runs threads that only the drop
+    /// stops: left running, they use the driver's libraries while the exit tears those down.
+    ///
+    /// Either way the work queued ahead of the exit runs first. A drop runs only ahead of every
+    /// exit handler, with the driver whole: an exit that cannot close the service that early,
+    /// such as one from a thread other than the main one, leaks it whatever this answers.
+    fn drops_at_exit() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 /// Pipeline stage a [`DeviceService`] runs on. Each stage gets its own runner thread per device,

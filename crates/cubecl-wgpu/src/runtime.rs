@@ -57,6 +57,13 @@ impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities.clone() as ServerUtilitiesHandle
     }
+
+    /// Dropped, since only destroying the device stops the threads its driver runs. NVIDIA's
+    /// Vulkan driver recompiles hot shaders on one, which crashes the process if it is still
+    /// compiling when the driver's exit handlers free the compiler.
+    fn drops_at_exit() -> bool {
+        true
+    }
 }
 
 impl<C: WgpuCompiler> Runtime for WgpuRuntime<C> {

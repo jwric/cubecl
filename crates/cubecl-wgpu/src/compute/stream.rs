@@ -464,7 +464,6 @@ impl WgpuStream {
             }
         }
 
-        let poll = self.poll.start_polling();
         let poison = self.poison.clone();
 
         Box::pin(async move {
@@ -488,9 +487,6 @@ impl WgpuStream {
                     }
                 }
             }
-
-            // Can stop polling now.
-            core::mem::drop(poll);
 
             let result = staged
                 .into_iter()
@@ -683,19 +679,19 @@ impl WgpuStream {
 
         let flush_error = self.flush(stream_id).err();
 
-        let queue = self.queue.clone();
         let error_future = error_scope.pop();
-        let poll = self.poll.start_polling();
         let poison = self.poison.clone();
 
+        let (sender, receiver) = cubecl_environment::future::channel::bounded::<()>(1);
+        poison.wake_on_loss(&sender);
+        let polling = self.poll.start_polling();
+        self.queue.on_submitted_work_done(move || {
+            // Signal that we're done.
+            let _ = sender.try_send(());
+            core::mem::drop(polling);
+        });
+
         Box::pin(async move {
-            let (sender, receiver) = cubecl_environment::future::channel::bounded::<()>(1);
-            poison.wake_on_loss(&sender);
-            queue.on_submitted_work_done(move || {
-                // Signal that we're done.
-                let _ = sender.try_send(());
-                core::mem::drop(poll);
-            });
             let _ = receiver.recv().await;
 
             poison.check()?;
