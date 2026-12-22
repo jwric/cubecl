@@ -1073,12 +1073,27 @@ fn device_instance(backend: wgpu::Backend, flags: InstanceFlags) -> wgpu::Instan
     if let Some((_, instance)) = instances.iter().find(|(api, _)| *api == backend) {
         return instance.clone();
     }
+    let instance = shareable_instance(backend, flags);
+    instances.push((backend, instance.clone()));
+    instance
+}
+
+/// A new instance on `backend` that several threads can ask for adapters at once.
+///
+/// NVIDIA's Vulkan driver fills in what it keeps of a physical device on an instance's first
+/// `vkGetPhysicalDeviceProperties2`, which wgpu calls to list adapters, and crashes when two
+/// threads make that first call together, though Vulkan lets them. Listing the adapters here
+/// makes it before the instance has a second user. Seen on Linux with drivers 620.70 and 620.85.
+fn shareable_instance(backend: wgpu::Backend, flags: InstanceFlags) -> wgpu::Instance {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: backend.into(),
         flags,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    instances.push((backend, instance.clone()));
+    #[cfg(not(target_family = "wasm"))]
+    if backend == wgpu::Backend::Vulkan {
+        future::block_on(instance.enumerate_adapters(backend.into()));
+    }
     instance
 }
 
@@ -1180,6 +1195,27 @@ fn try_device_override() -> Result<Option<WgpuDeviceKind>, WgpuInitError> {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod device_tests {
     use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter, and only NVIDIA's driver can fail it"]
+    fn threads_list_the_adapters_of_a_new_instance_at_once() {
+        const INSTANCE_COUNT: usize = 60;
+        const THREAD_COUNT: usize = 16;
+        let _instances = INSTANCES.lock();
+        for _ in 0..INSTANCE_COUNT {
+            let instance = shareable_instance(wgpu::Backend::Vulkan, InstanceFlags::default());
+            let start = Barrier::new(THREAD_COUNT);
+            std::thread::scope(|scope| {
+                for _ in 0..THREAD_COUNT {
+                    scope.spawn(|| {
+                        start.wait();
+                        future::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+                    });
+                }
+            });
+        }
+    }
 
     #[test]
     #[ignore = "requires a native Vulkan adapter (software adapters are supported)"]
