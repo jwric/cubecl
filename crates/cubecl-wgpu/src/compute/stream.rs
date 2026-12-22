@@ -379,6 +379,7 @@ impl WgpuStream {
                 let (resources, custom_handles, addresses) = resources.into_resources(self);
                 self.register_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
             }
+            ScheduleTask::EndWindow { token } => self.end_window(token),
         }
     }
 
@@ -594,67 +595,37 @@ impl WgpuStream {
                 }
                 profiler.stop(token)
             }
-            Timings::Device(..) => {
-                let poll = self.poll.start_polling();
-                self.compute_pass = None;
-
-                // Submit commands needed for profiling.
-                let readback = {
-                    let Timings::Device(timing) = &mut self.timings else {
-                        return Err(ProfileError::Unknown {
-                            reason: "Unexpected timings type".to_string(),
-                            backtrace: BackTrace::capture(),
-                        });
-                    };
-                    timing.stop_profile_setup(token, &self.device)?
-                };
-
-                // This flushes the queue to execute the encoder write command to write the
-                // timings.
-                self.tasks_count += 1;
-                let result = self.flush(stream_id);
-
-                let Timings::Device(timing) = &mut self.timings else {
-                    return Err(ProfileError::Unknown {
-                        reason: "Unexpected timings type".to_string(),
-                        backtrace: BackTrace::capture(),
-                    });
-                };
-
-                match result {
-                    Ok(_) => {
-                        let map_buffer = readback.map(|readback| {
-                            if timing.sampling().resolves_after_completion() {
-                                // Blocks like system timing's sync at a window's end. Resolving
-                                // later without waiting is not an option: the window's query
-                                // sets return to the pool here, and a pass that reuses one
-                                // before the resolve runs would overwrite the window's ends.
-                                if let Err(err) =
-                                    self.poison
-                                        .wait_unless_lost(&self.device, &self.queue, None)
-                                    && !self.poison.is_poisoned()
-                                {
-                                    log::warn!("waiting for a profiled window to complete: {err}");
-                                }
-                            }
-                            self.queue.submit([readback.commands]);
-                            readback.map_buffer
-                        });
-                        timing.stop_profile(map_buffer, poll, &self.poison)
+            Timings::Device(timing) => {
+                let mut readback = timing.take_ended()?;
+                if let Some(resolve) = readback.deferred.take() {
+                    // Blocks like system timing's sync at a window's end. Resolving later
+                    // without waiting is not an option: the window's query sets return to the
+                    // pool as it ends, and a pass that reuses one before the resolve runs would
+                    // overwrite the window's ends.
+                    if let Err(err) = self
+                        .poison
+                        .wait_unless_lost(&self.device, &self.queue, None)
+                        && !self.poison.is_poisoned()
+                    {
+                        log::warn!("waiting for a profiled window to complete: {err}");
                     }
-                    Err(err) => {
-                        // Dropped rather than mapped: the flush this window
-                        // needed has failed, so a map requested here may never
-                        // complete, and the map's callback is what releases the
-                        // poll handle. The query sets were already given back in
-                        // `stop_profile_setup`, so there is nothing else to undo.
-                        drop(readback);
-                        drop(poll);
-                        Err(ProfileError::Server(Box::new(err)))
-                    }
+                    self.queue.submit([resolve]);
                 }
+                Ok(timing.stop_profile(readback, self.poll.start_polling(), &self.poison))
             }
         }
+    }
+
+    /// Record the end of `token`'s window behind its last pass, for
+    /// [`end_profile`](Self::end_profile) to read once it is submitted.
+    fn end_window(&mut self, token: ProfilingToken) {
+        let Timings::Device(timing) = &mut self.timings else {
+            return;
+        };
+        self.compute_pass = None;
+        timing.end_window(token, &self.device, &mut self.encoder);
+        // Has the next flush submit the resolve even when it holds nothing else.
+        self.tasks_count += 1;
     }
 
     /// Drop `token`'s window without measuring it.

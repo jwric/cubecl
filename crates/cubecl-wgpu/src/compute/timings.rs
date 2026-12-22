@@ -7,6 +7,7 @@ use cubecl_common::profile::{Duration, Instant, ProfileDuration, ProfileTicks};
 use cubecl_core::server::{ProfileError, ProfilingToken};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
+use cubecl_environment::sync::Mutex;
 use wgpu::{QUERY_SIZE, QuerySet, QuerySetDescriptor, QueryType};
 
 use crate::compute::device_poison::PoisonWatch;
@@ -197,6 +198,9 @@ pub struct QueryProfiler {
     query_sets: HashMap<QuerySetId, QuerySetItem>,
     /// Allocates this profiler's timestamp query sets within the shared device budget.
     allocator: QuerySetAllocator,
+    readbacks: ReadbackPool,
+    /// The window [`end_window`](Self::end_window) ended last, until it is taken.
+    ended: Option<Result<TimestampReadback, ProfileError>>,
     current: Option<u64>,
     counter_token: u64,
     counter_query_set: u64,
@@ -207,12 +211,97 @@ pub struct QueryProfiler {
     epoch_instant: Instant,
 }
 
-/// The commands that resolve a window's timestamps into a mappable buffer, submitted after the
-/// command buffer holding the window's passes.
+/// The way of a window's timestamps back to the host.
 #[derive(Debug)]
 pub struct TimestampReadback {
-    pub commands: wgpu::CommandBuffer,
-    pub map_buffer: wgpu::Buffer,
+    /// The commands that resolve the timestamps, where they
+    /// [have to wait](TimestampSampling::resolves_after_completion) for the window's passes to
+    /// complete. Elsewhere the encoder of those passes already holds them.
+    pub deferred: Option<wgpu::CommandBuffer>,
+    buffers: ReadbackBuffers,
+}
+
+/// Where a window's two timestamps are resolved, then copied to be mapped.
+#[derive(Debug)]
+struct ReadbackBuffers {
+    resolve: wgpu::Buffer,
+    map: wgpu::Buffer,
+}
+
+impl ReadbackBuffers {
+    /// Offset of the end timestamp in `resolve`; the start one is at zero.
+    const RESOLVED_END_OFFSET_BYTES: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+    const TIMESTAMP_BYTES: u64 = QUERY_SIZE as u64;
+
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            resolve: create_resolve_buffer(
+                device,
+                Self::RESOLVED_END_OFFSET_BYTES + Self::TIMESTAMP_BYTES,
+            ),
+            map: create_map_buffer(device, 2 * Self::TIMESTAMP_BYTES),
+        }
+    }
+
+    /// Records the resolve of the start timestamp in `start` and the end one in `end`, and
+    /// their copy side by side into the mappable buffer.
+    fn record(&self, encoder: &mut wgpu::CommandEncoder, start: &QuerySet, end: &QuerySet) {
+        let (end_offset, size) = (Self::RESOLVED_END_OFFSET_BYTES, Self::TIMESTAMP_BYTES);
+        // Most windows end in the set they started in, which holds the two side by side.
+        if start == end {
+            let slots = PROFILE_START_INDEX..PROFILE_END_INDEX + 1;
+            encoder.resolve_query_set(start, slots, &self.resolve, 0);
+            encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.map, 0, 2 * size);
+            return;
+        }
+
+        let start_slot = PROFILE_START_INDEX..PROFILE_START_INDEX + 1;
+        let end_slot = PROFILE_END_INDEX..PROFILE_END_INDEX + 1;
+        encoder.resolve_query_set(start, start_slot, &self.resolve, 0);
+        encoder.resolve_query_set(end, end_slot, &self.resolve, end_offset);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.map, 0, size);
+        encoder.copy_buffer_to_buffer(&self.resolve, end_offset, &self.map, size, size);
+    }
+
+    /// The start and end timestamps, once the mappable buffer is mapped, which this ends.
+    fn read(&self) -> (u64, u64) {
+        let view = self
+            .map
+            .get_mapped_range(..)
+            .expect("the buffer should be mapped");
+        let ticks: [u64; 2] = bytemuck::pod_read_unaligned(&view);
+        drop(view);
+        self.map.unmap();
+        (ticks[0], ticks[1])
+    }
+}
+
+/// The readback buffers of windows already read, for the next windows to use again: a caller
+/// that times every frame would otherwise create two buffers a frame.
+///
+/// Shared with the measurements, each of which gives its buffers back as it is read. One dropped
+/// unread drops them instead, which ends their map if it is still pending.
+#[derive(Clone, Debug, Default)]
+struct ReadbackPool {
+    idle: Arc<Mutex<Vec<ReadbackBuffers>>>,
+}
+
+impl ReadbackPool {
+    /// How many buffer pairs are kept, so a caller that once left many windows unread does not
+    /// hold their memory for good.
+    const MAX_IDLE_COUNT: usize = 32;
+
+    fn take(&self, device: &wgpu::Device) -> ReadbackBuffers {
+        let idle = self.idle.lock().pop();
+        idle.unwrap_or_else(|| ReadbackBuffers::new(device))
+    }
+
+    fn give_back(&self, buffers: ReadbackBuffers) {
+        let mut idle = self.idle.lock();
+        if idle.len() < Self::MAX_IDLE_COUNT {
+            idle.push(buffers);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -228,19 +317,19 @@ struct QuerySetItem {
     num_ref: u32,
 }
 
-fn create_resolve_buffer(device: &wgpu::Device, count: u32) -> wgpu::Buffer {
+fn create_resolve_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("CubeCL gpu -> cpu resolve buffer"),
-        size: (QUERY_SIZE * count) as _,
+        size,
         usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
 }
 
-fn create_map_buffer(device: &wgpu::Device, count: u32) -> wgpu::Buffer {
+fn create_map_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("CubeCL gpu -> cpu map buffer"),
-        size: (QUERY_SIZE * count) as u64,
+        size,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -261,8 +350,8 @@ fn get_cur_timestamp(queue: &wgpu::Queue, device: &wgpu::Device, poison: &Poison
         count: 1,
     });
 
-    let resolve_buffer = create_resolve_buffer(device, 1);
-    let map_buffer = create_map_buffer(device, 1);
+    let resolve_buffer = create_resolve_buffer(device, QUERY_SIZE as u64);
+    let map_buffer = create_map_buffer(device, QUERY_SIZE as u64);
 
     let mut timestamp_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("wgpu-profiler gpu -> cpu query timestamp"),
@@ -334,6 +423,8 @@ impl QueryProfiler {
             query_sets: HashMap::new(),
             query_set_pool: Vec::new(),
             allocator: QuerySetAllocator::new(budget),
+            readbacks: ReadbackPool::default(),
+            ended: None,
             current: None,
             timestamps: HashMap::new(),
             init_tokens: Vec::new(),
@@ -369,7 +460,7 @@ impl QueryProfiler {
     /// Drop the window `token` opened without measuring it.
     ///
     /// Gives back the reference it holds on its start query set, which is what
-    /// [`stop_profile_setup`](Self::stop_profile_setup) does, and stops there:
+    /// [`end_window`](Self::end_window) does, and stops there:
     /// no resolve, no copy, no map buffer, and no flush, because nothing is
     /// going to read this window. A token still waiting for a query set is
     /// simply gone when [`init_query_set`](Self::init_query_set) drains the
@@ -382,31 +473,49 @@ impl QueryProfiler {
             return;
         };
 
-        if let Some(query_set) = self.query_sets.get_mut(&start) {
-            query_set.num_ref -= 1;
-            if query_set.num_ref == 0 {
-                self.cleanups.push(start);
-            }
-        }
+        self.release_start(start);
     }
 
     /// Where this profiler's timestamps are sampled, which says when the readback
-    /// [`stop_profile_setup`](Self::stop_profile_setup) returns may run, and what has to be
-    /// drained before a window opens.
+    /// [`end_window`](Self::end_window) records may run, and what has to be drained before a
+    /// window opens.
     pub fn sampling(&self) -> TimestampSampling {
         self.sampling
     }
 
-    /// Stop the profiling on a device.
-    ///
-    /// Returns the readback of the window's timestamps, which the caller submits after the
-    /// command buffer holding the window's passes, once [`sampling`](Self::sampling)
-    /// allows.
-    pub fn stop_profile_setup(
+    /// End `token`'s window after the passes `encoder` holds, for
+    /// [`take_ended`](Self::take_ended) to hand over once those are submitted.
+    pub fn end_window(
         &mut self,
         token: ProfilingToken,
         device: &wgpu::Device,
-    ) -> Result<Option<TimestampReadback>, ProfileError> {
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        self.ended = Some(self.record_readback(token, device, encoder));
+    }
+
+    /// The readback of the window ended last, which the caller has submitted.
+    ///
+    /// # Errors
+    ///
+    /// When the window was unknown, timed nothing or failed.
+    pub fn take_ended(&mut self) -> Result<TimestampReadback, ProfileError> {
+        self.ended.take().unwrap_or_else(|| {
+            Err(ProfileError::NotRegistered {
+                backtrace: BackTrace::capture(),
+            })
+        })
+    }
+
+    /// Records the resolve of the timestamps of `token`'s window in `encoder`, or, where
+    /// [`sampling`](Self::sampling) has it wait for the window's passes to complete, in commands
+    /// the readback holds.
+    fn record_readback(
+        &mut self,
+        token: ProfilingToken,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<TimestampReadback, ProfileError> {
         let timestamps =
             self.timestamps
                 .remove(&token)
@@ -418,136 +527,7 @@ impl QueryProfiler {
 
         *end = self.current;
 
-        // TODO: We could optimize this by having a single handle for both `start` and `end`
-        // when a single query_set is used, but it probably doesn't impact the real
-        // performance all that much.
-        let (Some(start), Some(end)) = (start, end) else {
-            return Ok(None);
-        };
-
-        // Captured eagerly: when a lookup below misses, the state that
-        // explains it is exactly what the lookups mutate.
-        let context = format!(
-            "start={start:?} end={end:?} current={:?}, live sets (id, refs): {:?}",
-            self.current,
-            self.query_sets
-                .iter()
-                .map(|(id, item)| (*id, item.num_ref))
-                .collect::<Vec<_>>(),
-        );
-        let query_set_error = || ProfileError::Unknown {
-            reason: format!("Can't resolve the query sets: {context}"),
-            backtrace: BackTrace::capture(),
-        };
-
-        let query_set_start = self.query_sets.get_mut(start).ok_or_else(query_set_error)?;
-
-        query_set_start.num_ref -= 1;
-        if query_set_start.num_ref == 0 {
-            self.cleanups.push(*start);
-        }
-
-        // TODO: Could use a StagingBelt for a small speedup here.
-        let resolve_start = create_resolve_buffer(device, 1);
-        let resolve_end = create_resolve_buffer(device, 1);
-        let map_buffer = create_map_buffer(device, 2);
-        let query_set_start = self.query_sets.get(start).ok_or_else(query_set_error)?;
-
-        let query_set_end = self.query_sets.get(end).ok_or_else(query_set_error)?;
-
-        let size = QUERY_SIZE as u64;
-        let start_slot = PROFILE_START_INDEX..PROFILE_START_INDEX + 1;
-        let end_slot = PROFILE_END_INDEX..PROFILE_END_INDEX + 1;
-        let mut readback = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("CubeCL profile readback"),
-        });
-        readback.resolve_query_set(&query_set_start.query_set, start_slot, &resolve_start, 0);
-        readback.resolve_query_set(&query_set_end.query_set, end_slot, &resolve_end, 0);
-        readback.copy_buffer_to_buffer(&resolve_start, 0, &map_buffer, 0, size);
-        readback.copy_buffer_to_buffer(&resolve_end, 0, &map_buffer, size, size);
-
-        Ok(Some(TimestampReadback {
-            commands: readback.finish(),
-            map_buffer,
-        }))
-    }
-
-    pub fn stop_profile(
-        &self,
-        map_buffer: Option<wgpu::Buffer>,
-        poll_signal: Arc<()>,
-        poison: &PoisonWatch,
-    ) -> Result<ProfileDuration, ProfileError> {
-        if let Some(map_buffer) = map_buffer {
-            let period = self.queue_period;
-            let epoch_tick = self.epoch_tick;
-            let epoch_instant = self.epoch_instant;
-
-            // The map starts now, not when the measurement is first read, and the
-            // poll handle lives only until it completes. A caller may keep the
-            // measurement unread for a whole pass, and a handle held that long
-            // keeps the poll thread spinning on an idle queue with no map to
-            // drive. A map that never completes still releases it: dropping the
-            // buffer aborts the map and calls this back.
-            let (sender, rec) = cubecl_environment::future::channel::bounded(1);
-            poison.wake_on_loss(&sender);
-            map_buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |v| {
-                    core::mem::drop(poll_signal);
-                    // This might fail if the channel is closed (eg. the future is dropped).
-                    // This is fine, just means results aren't needed anymore.
-                    let _ = sender.try_send(v);
-                });
-
-            Ok(ProfileDuration::new_device_time_maybe(async move {
-                match rec.recv().await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        log::warn!("wgpu: a profile's timestamps could not be mapped ({err})");
-                        return None;
-                    }
-                    // Closed by a device loss, which the device-lost callback has logged.
-                    Err(_) => return None,
-                }
-
-                let binding = map_buffer.slice(..).get_mapped_range().unwrap();
-                let data: &[u64] = bytemuck::try_cast_slice(&binding).unwrap();
-                let (raw_start, raw_end) = (data[0], data[1]);
-                drop(binding);
-                map_buffer.unmap();
-
-                // The window's two ends have to have been written, and in order.
-                //
-                // A slot the GPU never wrote back reads as zero, and an end that
-                // precedes its start is a pair that does not describe one span --
-                // observed on Metal, where the two ends resolved from passes the
-                // device had not ordered that way, some microseconds apart.
-                //
-                // Both used to reach `duration()`, which subtracts saturating and
-                // so answered zero. Zero is the fastest duration there is, so an
-                // autotune candidate carrying one wins every comparison it enters:
-                // that is how an unmeasured row came to be cached as the best.
-                // Neither is a measurement, so neither gets a number.
-                if raw_start == 0 || raw_end == 0 || raw_end <= raw_start {
-                    return None;
-                }
-
-                // Get nr. of ticks since epoch.
-                let data_start = raw_start.saturating_sub(epoch_tick);
-                let data_end = raw_end.saturating_sub(epoch_tick);
-
-                // Convert to a duration.
-                let start_duration = Duration::from_nanos((data_start as f64 * period) as u64);
-                let end_duration = Duration::from_nanos((data_end as f64 * period) as u64);
-
-                // Convert to an `Instant`.
-                let instant_start = epoch_instant + start_duration;
-                let instant_end = epoch_instant + end_duration;
-
-                Some(ProfileTicks::from_start_end(instant_start, instant_end))
-            }))
-        } else {
+        let (Some(start), Some(end)) = (*start, *end) else {
             // Nothing the window enqueued was timestamped, so there is no timing to resolve.
             //
             // This used to answer with `from_start_end(now, now)` — a duration of exactly zero —
@@ -561,10 +541,132 @@ impl QueryProfiler {
             //
             // So the absence stays an absence. A caller that wants a number for an empty window
             // can map this to zero itself, having decided that is what it means.
-            Err(ProfileError::NotMeasured {
+            return Err(ProfileError::NotMeasured {
                 backtrace: BackTrace::capture(),
-            })
+            });
+        };
+
+        self.release_start(start);
+        let (Some(start_set), Some(end_set)) =
+            (self.query_sets.get(&start), self.query_sets.get(&end))
+        else {
+            return Err(ProfileError::Unknown {
+                reason: format!(
+                    "Can't resolve the query sets: start={start} end={end}, live sets (id, refs): \
+                     {:?}",
+                    self.query_sets
+                        .iter()
+                        .map(|(id, item)| (*id, item.num_ref))
+                        .collect::<Vec<_>>(),
+                ),
+                backtrace: BackTrace::capture(),
+            });
+        };
+
+        let buffers = self.readbacks.take(device);
+        let deferred = match self.sampling.resolves_after_completion() {
+            true => {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("CubeCL profile readback"),
+                });
+                buffers.record(&mut encoder, &start_set.query_set, &end_set.query_set);
+                Some(encoder.finish())
+            }
+            false => {
+                buffers.record(encoder, &start_set.query_set, &end_set.query_set);
+                None
+            }
+        };
+
+        Ok(TimestampReadback { deferred, buffers })
+    }
+
+    /// Gives back the reference a window holds on the query set it started in.
+    fn release_start(&mut self, start: QuerySetId) {
+        if let Some(query_set) = self.query_sets.get_mut(&start) {
+            query_set.num_ref -= 1;
+            if query_set.num_ref == 0 {
+                self.cleanups.push(start);
+            }
         }
+    }
+
+    /// Starts reading `readback`, whose commands are submitted, and holds `poll_signal` until it
+    /// has arrived.
+    pub fn stop_profile(
+        &self,
+        readback: TimestampReadback,
+        poll_signal: Arc<()>,
+        poison: &PoisonWatch,
+    ) -> ProfileDuration {
+        let buffers = readback.buffers;
+        let readbacks = self.readbacks.clone();
+        let period = self.queue_period;
+        let epoch_tick = self.epoch_tick;
+        let epoch_instant = self.epoch_instant;
+
+        // The map starts now, not when the measurement is first read, and the
+        // poll handle lives only until it completes. A caller may keep the
+        // measurement unread for a whole pass, and a handle held that long
+        // keeps the poll thread spinning on an idle queue with no map to
+        // drive. A map that never completes still releases it: dropping the
+        // buffers aborts the map and calls this back.
+        let (sender, rec) = cubecl_environment::future::channel::bounded(1);
+        poison.wake_on_loss(&sender);
+        buffers
+            .map
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |v| {
+                core::mem::drop(poll_signal);
+                // This might fail if the channel is closed (eg. the future is dropped).
+                // This is fine, just means results aren't needed anymore.
+                let _ = sender.try_send(v);
+            });
+
+        ProfileDuration::new_device_time_maybe(async move {
+            match rec.recv().await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    log::warn!("wgpu: a profile's timestamps could not be mapped ({err})");
+                    return None;
+                }
+                // Closed by a device loss, which the device-lost callback has logged.
+                Err(_) => return None,
+            }
+
+            let (raw_start, raw_end) = buffers.read();
+            readbacks.give_back(buffers);
+
+            // The window's two ends have to have been written, and in order.
+            //
+            // A slot the GPU never wrote back reads as zero, and an end that
+            // precedes its start is a pair that does not describe one span --
+            // observed on Metal, where the two ends resolved from passes the
+            // device had not ordered that way, some microseconds apart.
+            //
+            // Both used to reach `duration()`, which subtracts saturating and
+            // so answered zero. Zero is the fastest duration there is, so an
+            // autotune candidate carrying one wins every comparison it enters:
+            // that is how an unmeasured row came to be cached as the best.
+            // Neither is a measurement, so neither gets a number.
+            if raw_start == 0 || raw_end == 0 || raw_end <= raw_start {
+                return None;
+            }
+
+            // Get nr. of ticks since epoch.
+            let data_start = raw_start.saturating_sub(epoch_tick);
+            let data_end = raw_end.saturating_sub(epoch_tick);
+
+            // Convert to a duration.
+            let start_duration = Duration::from_nanos((data_start as f64 * period) as u64);
+            let end_duration = Duration::from_nanos((data_end as f64 * period) as u64);
+
+            // Convert to an `Instant`.
+            let instant_start = epoch_instant + start_duration;
+            let instant_end = epoch_instant + end_duration;
+
+            Some(ProfileTicks::from_start_end(instant_start, instant_end))
+        })
     }
 
     /// Returns the timestamp writes a [`wgpu::ComputePass`] about to be opened should carry.
@@ -643,7 +745,7 @@ impl QueryProfiler {
     ///
     /// The set [`current`](Self::current) names is held back even when its start references are
     /// all gone, because it is still the *end* marker:
-    /// [`stop_profile_setup`](Self::stop_profile_setup) writes `end = self.current` and then
+    /// [`end_window`](Self::end_window) writes `end = self.current` and then
     /// resolves it, so recycling it here leaves a profile that started earlier unable to read its
     /// own end timestamp.
     fn cleanup_query_sets(&mut self) {
@@ -664,5 +766,45 @@ impl QueryProfiler {
         });
 
         self.cleanups = cleanups;
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use cubecl_environment::future;
+
+    fn noop_device() -> wgpu::Device {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        let adapter = wgpu::Instance::new(descriptor).request_adapter(&Default::default());
+        let adapter = future::block_on(adapter).expect("the noop adapter exists");
+        let device = adapter.request_device(&Default::default());
+        future::block_on(device).expect("the noop device opens").0
+    }
+
+    #[test]
+    fn a_window_takes_the_buffers_of_one_already_read() {
+        let device = noop_device();
+        let pool = ReadbackPool::default();
+        let first = pool.take(&device);
+        let map = first.map.clone();
+
+        let second = pool.take(&device);
+        assert_ne!(second.map, map, "the first window is still unread");
+
+        pool.give_back(first);
+        assert_eq!(pool.take(&device).map, map);
+    }
+
+    #[test]
+    fn a_pool_keeps_no_more_than_its_limit() {
+        let device = noop_device();
+        let pool = ReadbackPool::default();
+        for _ in 0..=ReadbackPool::MAX_IDLE_COUNT {
+            pool.give_back(ReadbackBuffers::new(&device));
+        }
+        assert_eq!(pool.idle.lock().len(), ReadbackPool::MAX_IDLE_COUNT);
     }
 }

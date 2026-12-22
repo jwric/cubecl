@@ -7,7 +7,7 @@ use crate::{
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
 use cubecl_common::{bytes::Bytes, pool::LeaseHandle, profile::TimingMethod};
-use cubecl_core::server::{BufferBinding, DeviceCaptures};
+use cubecl_core::server::{BufferBinding, DeviceCaptures, ProfilingToken};
 use cubecl_core::{CubeCount, MemoryConfiguration, server::MetadataBindingInfo, zspace::SmallVec};
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
@@ -45,6 +45,12 @@ pub enum ScheduleTask {
         /// when this task is drained and the handle drops.
         shared_inputs: LeaseHandle<SharedMemoryBindings>,
     },
+    /// Represents the end of a profile window, queued so that the submission holding the
+    /// window's last tasks also resolves its timestamps.
+    EndWindow {
+        /// The window, which [`WgpuStream::end_profile`] then reads.
+        token: ProfilingToken,
+    },
 }
 
 impl core::fmt::Debug for ScheduleTask {
@@ -57,6 +63,7 @@ impl core::fmt::Debug for ScheduleTask {
                 "Execute(resources={}, cube_count={count:?})",
                 resources.resources.len()
             )),
+            Self::EndWindow { token } => f.write_fmt(format_args!("EndWindow({token:?})")),
         }
     }
 }
