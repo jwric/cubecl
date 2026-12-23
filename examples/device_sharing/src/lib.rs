@@ -34,6 +34,8 @@ mod device_sharing_wgpu {
             device,
             queue,
             backend: AutoGraphicsApi::backend(),
+            // wgpu alone opens a device without all that SPIR-V needs, so this one runs WGSL.
+            spirv: None,
         }
     }
 

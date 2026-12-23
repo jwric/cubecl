@@ -2,8 +2,8 @@ use std::marker::PhantomData;
 
 use crate::WgpuCompiler;
 use crate::{
-    AutoCompiler, AutoGraphicsApi, GraphicsApi, WgpuBackend, WgpuDevice, WgpuDeviceKind, backend,
-    compute::WgpuServer, contiguous_strides,
+    AutoCompiler, AutoGraphicsApi, GraphicsApi, SpirvDevice, WgpuBackend, WgpuDevice,
+    WgpuDeviceKind, backend, compute::WgpuServer, contiguous_strides,
 };
 use cubecl_common::device::{Device, DeviceService, ServiceId};
 use cubecl_common::profile::TimingMethod;
@@ -475,7 +475,9 @@ impl RuntimeOptions {
 
 /// A complete setup used to run wgpu.
 ///
-/// These can either be created with [`init_setup`] or [`init_setup_async`].
+/// These can either be created with [`init_setup`] or [`init_setup_async`], which also register
+/// them, with [`WgpuSetup::request`] on an adapter of the caller's choice, or from the handles of
+/// an existing device.
 #[derive(Clone, Debug)]
 pub struct WgpuSetup {
     /// The underlying wgpu instance.
@@ -488,6 +490,36 @@ pub struct WgpuSetup {
     pub queue: wgpu::Queue,
     /// The backend used by the setup.
     pub backend: wgpu::Backend,
+    /// The statement that `device` runs SPIR-V kernels. Without one, or with one about another
+    /// device, kernels compile to WGSL on Vulkan. No other backend reads it.
+    pub spirv: Option<SpirvDevice>,
+}
+
+impl WgpuSetup {
+    /// Opens a device on `adapter` with everything it offers that the compilers of this build
+    /// use, and states what it was opened for.
+    ///
+    /// This is the device a client made without a setup runs on. Hand the setup to
+    /// [`try_init_device`] to run kernels on it.
+    ///
+    /// # Errors
+    ///
+    /// [`WgpuInitError::RequestDevice`] when the adapter refuses the device.
+    pub async fn request(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+    ) -> Result<Self, WgpuInitError> {
+        let backend = adapter.get_info().backend;
+        let (device, queue, spirv) = backend::try_request_device(&adapter).await?;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            backend,
+            spirv,
+        })
+    }
 }
 
 /// Create a [`WgpuDevice`] on an existing [`WgpuSetup`].
@@ -572,13 +604,12 @@ pub async fn init_setup_async<G: GraphicsApi>(
 
 /// Register an existing setup without changing its enabled GPU capabilities.
 ///
-/// Uses [`AutoCompiler`] with WGSL fallback. Use [`try_init_device_with_api`] to require
-/// an explicit graphics API and its compiler support. The supplied device must enable
-/// the features required by the selected compiler, including native extensions when
-/// using SPIR-V or MSL. Registration does not
-/// validate every native requirement. Each call allocates a new runtime identity;
-/// repeated registration of the same handles is not detected. Register once, then
-/// clone the returned device.
+/// Uses [`AutoCompiler`], which follows what the device was opened with: SPIR-V on Vulkan where
+/// [`WgpuSetup::spirv`] states it, MSL on Metal where the device enables
+/// [`PASSTHROUGH_SHADERS`](wgpu::Features::PASSTHROUGH_SHADERS), and WGSL otherwise. Use
+/// [`try_init_device_with_api`] to require an explicit graphics API and its compiler support.
+/// Each call allocates a new runtime identity; repeated registration of the same handles is not
+/// detected. Register once, then clone the returned device.
 pub fn try_init_device(
     setup: WgpuSetup,
     options: RuntimeOptions,
@@ -831,7 +862,7 @@ fn try_create_server<C: WgpuCompiler>(
         }
     }
 
-    backend::register_features(&setup.adapter, &mut device_props, &mut compilation_options);
+    backend::register_features(&setup, &mut device_props, &mut compilation_options);
     #[cfg(feature = "spirv")]
     if device_props.features.host_memory_import {
         device_props.features.host_memory_import =
@@ -980,14 +1011,7 @@ async fn try_create_setup(device: &WgpuDevice) -> Result<WgpuSetup, WgpuInitErro
         message: "no adapter found on the requested graphics API".into(),
     })?;
     let (instance, adapter) = request_adapter(device, backend).await?;
-    let (device, queue) = backend::try_request_device(&adapter).await?;
-    Ok(WgpuSetup {
-        instance,
-        adapter,
-        device,
-        queue,
-        backend,
-    })
+    WgpuSetup::request(instance, adapter).await
 }
 
 async fn request_adapter(

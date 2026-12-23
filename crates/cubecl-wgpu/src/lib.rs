@@ -9,12 +9,14 @@ mod compute;
 mod device;
 mod graphics;
 mod runtime;
+mod spirv_device;
 
 pub use compiler::base::*;
 pub use compute::*;
 pub use device::*;
 pub use graphics::*;
 pub use runtime::*;
+pub use spirv_device::*;
 /// The exact wgpu version used by this runtime, for sharing resources with applications.
 pub use wgpu;
 

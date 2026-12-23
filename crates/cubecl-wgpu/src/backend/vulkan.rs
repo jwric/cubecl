@@ -59,6 +59,9 @@ pub async fn request_vulkan_device(adapter: &wgpu::Adapter) -> Option<(wgpu::Dev
 
 /// Request a native Vulkan device, or return `None` when native compilation is unsupported.
 /// Returns an error if the adapter does not use Vulkan.
+///
+/// A [`WgpuSetup`](crate::WgpuSetup) of the device compiles to SPIR-V once it states so, as
+/// [`WgpuSetup::request`](crate::WgpuSetup::request) does by itself.
 pub async fn try_request_vulkan_device(
     adapter: &wgpu::Adapter,
 ) -> Result<Option<(wgpu::Device, wgpu::Queue)>, crate::WgpuInitError> {
@@ -76,6 +79,22 @@ pub async fn try_request_vulkan_device(
     }
 }
 
+/// Fill in the capacity and the compute units of the card behind `adapter`. Neither is a feature
+/// of the device, so a card whose kernels compile to WGSL still reports them.
+pub fn register_hardware(adapter: &wgpu::Adapter, props: &mut DeviceProperties) {
+    // SAFETY: the hal adapter is only read while `adapter` keeps it alive.
+    let Some(adapter) = (unsafe { adapter.as_hal::<hal::api::Vulkan>() }) else {
+        return;
+    };
+    let heaps = device_local_heaps(adapter.shared_instance(), adapter.raw_physical_device());
+    if let Some(largest) = capacity(&heaps) {
+        props.memory.set_max_memory(largest);
+    }
+    props.hardware.num_streaming_multiprocessors = compute_units(&adapter);
+}
+
+/// Register what SPIR-V kernels can use on a device opened for them, or return `false` where the
+/// adapter lacks what they need.
 pub fn register_vulkan_features(
     adapter: &wgpu::Adapter,
     props: &mut DeviceProperties,
@@ -314,17 +333,6 @@ fn register_features(
     comp_options: &mut WgpuCompilationOptions,
 ) -> bool {
     let ash = adapter.shared_instance();
-    let heaps = device_local_heaps(ash, adapter.raw_physical_device());
-
-    // Read before the checks below, because capacity is not a feature: it asks
-    // only for the memory properties every Vulkan device reports, and a device
-    // those checks decline runs on WGSL with its capacity still true.
-    if let Some(largest) = capacity(&heaps) {
-        props.memory.set_max_memory(largest);
-    }
-    // The compute units are hardware too, read here rather than with the properties
-    // `ExtendedFeatures` queries below: a device those checks decline still has them.
-    props.hardware.num_streaming_multiprocessors = compute_units(adapter);
 
     // Can't even query for required features without `PhysicalDeviceFeatures2`
     if ash.instance_api_version() < API_VERSION_1_1
@@ -430,7 +438,7 @@ fn register_features(
     // needs a check that wgpu allocates storage buffers from it.
     if let Some(index_64) = &extended_feat.index_64
         && index_64.shader64_bit_indexing == TRUE
-        && let Some(heap) = heaps.first()
+        && let Some(heap) = device_local_heaps(ash, adapter.raw_physical_device()).first()
     {
         props.memory.max_page_size = heap.size;
     }

@@ -88,6 +88,25 @@ fn request_device(
     }
 }
 
+/// Fill in the capacity and the register count of the card behind `adapter`. Neither is a feature
+/// of the device, so a card whose kernels compile to WGSL still reports them.
+#[cfg(target_vendor = "apple")]
+pub fn register_hardware(adapter: &wgpu::Adapter, props: &mut DeviceProperties) {
+    use objc2_metal::{MTLDevice, MTLGPUFamily};
+
+    // SAFETY: the hal adapter is only read while `adapter` keeps it alive.
+    let Some(adapter) = (unsafe { adapter.as_hal::<hal::api::Metal>() }) else {
+        return;
+    };
+    let raw = adapter.raw_device();
+    // Metal's capacity is the working set it recommends staying under.
+    props
+        .memory
+        .set_max_memory(raw.recommendedMaxWorkingSetSize());
+    props.hardware.max_unit_register_count =
+        raw.supportsFamily(MTLGPUFamily::Apple7).then_some(128);
+}
+
 #[cfg(target_vendor = "apple")]
 pub fn register_metal_features(
     adapter: &wgpu::Adapter,
@@ -114,16 +133,6 @@ pub fn register_metal_features(
             return false;
         };
         let raw = adapter.raw_device();
-
-        // Metal's capacity is the working set it recommends staying under.
-        // Read before the family and compiler checks below, because either can
-        // decline the backend and leave the device on WGSL, where the capacity
-        // still holds.
-        props
-            .memory
-            .set_max_memory(raw.recommendedMaxWorkingSetSize());
-        props.hardware.max_unit_register_count =
-            raw.supportsFamily(MTLGPUFamily::Apple7).then_some(128);
 
         // The native feature profile includes plane and CMMA operations that rely on Metal's
         // SIMD-scoped capabilities. Metal can report those capabilities through overlapping
@@ -201,6 +210,9 @@ impl MslSupport {
         }
     }
 }
+
+#[cfg(not(target_vendor = "apple"))]
+pub fn register_hardware(_: &wgpu::Adapter, _: &mut DeviceProperties) {}
 
 #[cfg(not(target_vendor = "apple"))]
 pub fn register_metal_features(

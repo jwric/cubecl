@@ -1,5 +1,5 @@
 use super::wgsl;
-use crate::AutoRepresentationRef;
+use crate::{AutoRepresentationRef, SpirvDevice, WgpuSetup};
 use cubecl_core::WgpuCompilationOptions;
 use cubecl_ir::features::{EmulatedInstruction, Features};
 use cubecl_ir::{DeviceProperties, PhysicalDevice};
@@ -77,17 +77,21 @@ impl<'a> ModuleSource<'a> {
     }
 }
 
-/// Request a device, returning device creation failures.
+/// Request a device for the compiler this build picks on `adapter`, returning device creation
+/// failures.
 pub async fn try_request_device(
     adapter: &Adapter,
-) -> Result<(Device, Queue), crate::WgpuInitError> {
-    if let Some(result) = request_vulkan_device(adapter).await? {
-        return Ok(result);
+) -> Result<(Device, Queue, Option<SpirvDevice>), crate::WgpuInitError> {
+    if let Some((device, queue)) = request_vulkan_device(adapter).await? {
+        // SAFETY: a device `request_vulkan_device` returns was opened for SPIR-V.
+        let spirv = unsafe { SpirvDevice::assume_enabled(&device) };
+        return Ok((device, queue, Some(spirv)));
     }
-    if let Some(result) = request_metal_device(adapter).await? {
-        return Ok(result);
+    if let Some((device, queue)) = request_metal_device(adapter).await? {
+        return Ok((device, queue, None));
     }
-    wgsl::try_request_device(adapter).await
+    let (device, queue) = wgsl::try_request_device(adapter).await?;
+    Ok((device, queue, None))
 }
 
 #[cfg(feature = "spirv")]
@@ -126,19 +130,42 @@ async fn request_metal_device(
     Ok(None)
 }
 
+/// Register what kernels on `setup` can use, under the compiler its device was opened for.
 pub fn register_features(
-    adapter: &Adapter,
+    setup: &WgpuSetup,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) {
     register_polyfilled_instructions(&mut props.features);
-    if register_vulkan_features(adapter, props, comp_options) {
+    register_hardware(&setup.adapter, props);
+    if register_vulkan_features(setup, props, comp_options) {
         return;
     }
-    if register_metal_features(adapter, props, comp_options) {
+    if register_metal_features(setup, props, comp_options) {
         return;
     }
-    wgsl::register_wgsl_features(adapter, props, comp_options);
+    wgsl::register_wgsl_features(&setup.adapter, props, comp_options);
+}
+
+/// What the graphics API states of the card behind `adapter`, true whichever compiler the device
+/// runs.
+#[cfg_attr(
+    not(any(feature = "spirv", all(feature = "msl", target_os = "macos"))),
+    expect(unused_variables)
+)]
+fn register_hardware(adapter: &Adapter, props: &mut DeviceProperties) {
+    #[cfg(feature = "spirv")]
+    vulkan::register_hardware(adapter, props);
+    #[cfg(all(feature = "msl", target_os = "macos"))]
+    metal::register_hardware(adapter, props);
+}
+
+/// Whether `device` takes native shader code, which both native compilers hand it.
+#[cfg(any(feature = "spirv", all(feature = "msl", target_os = "macos")))]
+fn takes_native_shaders(device: &Device) -> bool {
+    device
+        .features()
+        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
 }
 
 /// The instructions every compiler this runtime picks lowers to a polyfill: SPIR-V, MSL and
@@ -149,44 +176,52 @@ fn register_polyfilled_instructions(features: &mut Features) {
         .insert(EmulatedInstruction::BytePermute);
 }
 
+/// Register the SPIR-V compiler's features, or return `false` for a device not opened for it.
 #[cfg(feature = "spirv")]
-pub fn register_vulkan_features(
-    adapter: &Adapter,
+fn register_vulkan_features(
+    setup: &WgpuSetup,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) -> bool {
-    if is_vulkan(adapter) {
-        vulkan::register_vulkan_features(adapter, props, comp_options)
-    } else {
-        false
+    if !is_vulkan(&setup.adapter) {
+        return false;
     }
+    let stated = (setup.spirv.as_ref()).is_some_and(|spirv| spirv.is(&setup.device));
+    if !stated || !takes_native_shaders(&setup.device) {
+        log::info!(
+            "The Vulkan device was not opened for SPIR-V, so its kernels compile to WGSL. \
+             `WgpuSetup::request` opens one for SPIR-V where the adapter supports it."
+        );
+        return false;
+    }
+    vulkan::register_vulkan_features(&setup.adapter, props, comp_options)
 }
 
 #[cfg(not(feature = "spirv"))]
-pub fn register_vulkan_features(
-    _adapter: &Adapter,
+fn register_vulkan_features(
+    _setup: &WgpuSetup,
     _props: &mut DeviceProperties,
     _comp_options: &mut WgpuCompilationOptions,
 ) -> bool {
     false
 }
 
+/// Register the MSL compiler's features, or return `false` for a device that cannot run it. What
+/// MSL needs of a device beyond its GPU family is all in the features wgpu reports.
 #[cfg(all(feature = "msl", target_os = "macos"))]
-pub fn register_metal_features(
-    adapter: &Adapter,
+fn register_metal_features(
+    setup: &WgpuSetup,
     props: &mut DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) -> bool {
-    if is_metal(adapter) {
-        metal::register_metal_features(adapter, props, comp_options)
-    } else {
-        false
-    }
+    is_metal(&setup.adapter)
+        && takes_native_shaders(&setup.device)
+        && metal::register_metal_features(&setup.adapter, props, comp_options)
 }
 
 #[cfg(not(all(feature = "msl", target_os = "macos")))]
-pub fn register_metal_features(
-    _adapter: &Adapter,
+fn register_metal_features(
+    _setup: &WgpuSetup,
     _props: &mut DeviceProperties,
     _comp_options: &mut WgpuCompilationOptions,
 ) -> bool {
