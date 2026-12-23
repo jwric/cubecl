@@ -154,6 +154,11 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         artifact.pipeline = Some(self.build(id, &artifact)?);
         Ok(artifact)
     }
+
+    /// The store keeps no pipeline.
+    fn restore(&self, id: &ArtifactId<MetadataLayout>, artifact: &mut WgpuArtifact) {
+        artifact.pipeline = self.build(id, artifact).ok();
+    }
 }
 
 /// The bindings of the shader `repr` describes, laid out for `metadata`, and the bytes of its

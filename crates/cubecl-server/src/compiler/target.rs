@@ -80,6 +80,16 @@ pub trait ArtifactCompiler: Sync {
         lowered: Self::Lowered,
     ) -> Result<Self::Artifact, LaunchError>;
 
+    /// Does to `artifact`, read from the compilation store for `id`, the part of
+    /// [`finalize`](Self::finalize) the store does not keep, so those of a batch run alongside
+    /// each other too. One that cannot is left as it was, for [`CompilationTarget::load`] to
+    /// report.
+    ///
+    /// The default leaves it as it is, for a backend whose store keeps all of it.
+    fn restore(&self, id: &ArtifactId<Self::Variant>, artifact: &mut Self::Artifact) {
+        let _ = (id, artifact);
+    }
+
     /// What the device's compiler reported of the registers `artifact` spills, read from the
     /// artifact alone, whether it was just finalized or read from the compilation store.
     ///

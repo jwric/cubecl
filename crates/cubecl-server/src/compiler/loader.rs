@@ -306,9 +306,9 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// Obtains each requested kernel's artifact from the store or the
     /// compiler, and loads it.
     ///
-    /// The store and the loads are reached in order, on this thread; lowering
-    /// and finalizing run on several threads at once when more than one
-    /// kernel has that step to take.
+    /// The store and the loads are reached in order, on this thread; restoring,
+    /// lowering and finalizing run on several threads at once when more than
+    /// one kernel has that step to take.
     fn compile(
         &mut self,
         requests: Vec<Request<'_, VariantOf<T>>>,
@@ -327,6 +327,9 @@ impl<T: CompilationTarget> KernelLoader<T> {
         jobs.iter_mut().for_each(Job::settle);
 
         let compiler = self.target.compiler();
+        let mut stored: Vec<&mut Job<'_, T>> =
+            jobs.iter_mut().filter(|job| !job.is_missing()).collect();
+        for_each_at_once(&mut stored, self.parallelism, |job| job.restore(compiler));
         let mut missing: Vec<&mut Job<'_, T>> =
             jobs.iter_mut().filter(|job| job.is_missing()).collect();
         let threads = self.parallelism.min(missing.len()).max(1);
@@ -783,6 +786,16 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
                 outcome: CompilationOutcome::Loaded,
             };
         }
+    }
+
+    /// Has the device build what the store held, as far as any thread can.
+    fn restore(&mut self, compiler: &T::Compiler) {
+        let Step::Ready { artifact, .. } = &mut self.step else {
+            return;
+        };
+        let started = Instant::now();
+        compiler.restore(&self.id, artifact);
+        self.recording.worked(started.elapsed());
     }
 
     /// Lowers a kernel the store did not hold.
@@ -1683,6 +1696,27 @@ mod tests {
         assert_eq!(lowered, finalized);
     }
 
+    /// What the store held of a batch is restored on several threads, not one
+    /// after another as it loads, and nothing of it is lowered.
+    #[test]
+    #[serial_test::serial(records)]
+    fn stored_kernels_restore_together() {
+        let mut loader = loader(4);
+        loader.target.holding = true;
+        loader.target.compiler.lowering = SLOW_LOWERING;
+        let logger = ServerLogger::default();
+        for number in 0..3 {
+            loader.enqueue(Box::new(Numbered(number)), ());
+        }
+        loader.load(&Numbered(3), &id(3), &logger).unwrap();
+
+        let compiler = &loader.target.compiler;
+        let restored = compiler.restored_on.lock().unwrap().clone();
+        let threads: BTreeSet<&String> = restored.values().collect();
+        assert_eq!((compiler.lowered(), restored.len()), (0, 4));
+        assert!(threads.len() > 1, "restored on {threads:?}");
+    }
+
     /// A kernel about to execute compiles the queue even when it is loaded
     /// itself: the queue promises to be compiled by then.
     #[test]
@@ -1993,6 +2027,8 @@ mod tests {
         by_source: alloc::collections::BTreeMap<String, u32>,
         /// Whether it keeps nothing between runs, by source or otherwise.
         storeless: bool,
+        /// Whether its store holds every kernel.
+        holding: bool,
         /// The number of the kernel the device refuses to load.
         rejecting: Option<u32>,
     }
@@ -2032,6 +2068,9 @@ mod tests {
         lowered_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
         /// The thread each kernel finalized on, by number.
         finalized_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
+        /// The thread each stored kernel was restored on, by number; as long
+        /// as a lowering takes.
+        restored_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
     }
 
     impl FakeCompiler {
@@ -2112,6 +2151,12 @@ mod tests {
                 false => Ok(lowered.0),
             }
         }
+
+        fn restore(&self, _id: &ArtifactId<()>, artifact: &mut u32) {
+            std::thread::sleep(self.lowering);
+            let thread = alloc::format!("{:?}", std::thread::current().id());
+            self.restored_on.lock().unwrap().insert(*artifact, thread);
+        }
     }
 
     impl CompilationTarget for Fake {
@@ -2126,8 +2171,10 @@ mod tests {
             !self.storeless
         }
 
-        fn stored(&mut self, _id: &ArtifactId<()>) -> Option<u32> {
-            None
+        fn stored(&mut self, stored: &ArtifactId<()>) -> Option<u32> {
+            (0..64)
+                .filter(|_| self.holding)
+                .find(|number| id(*number) == *stored)
         }
 
         fn load(
