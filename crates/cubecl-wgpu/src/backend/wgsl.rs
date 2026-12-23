@@ -44,18 +44,19 @@ pub async fn try_request_device(
         })
 }
 
+/// Register what WGSL kernels can use on a device that enables `features`.
 pub fn register_wgsl_features(
-    adapter: &wgpu::Adapter,
+    features: Features,
     props: &mut cubecl_ir::DeviceProperties,
     comp_options: &mut WgpuCompilationOptions,
 ) {
-    register_types(props, adapter);
+    register_types(props, features);
     if props.supports_type(ElemType::UInt(UIntKind::U64)) {
         comp_options.supports_u64 = true;
     }
 }
 
-pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
+fn register_types(props: &mut DeviceProperties, features: Features) {
     use cubecl_core::ir::{AddressType, ElemType, FloatKind, IntKind};
     use cubecl_ir::features::*;
 
@@ -95,20 +96,18 @@ pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
         );
     }
 
-    let feats = adapter.features();
-
-    if feats.contains(wgpu::Features::SHADER_INT64) {
+    if features.contains(wgpu::Features::SHADER_INT64) {
         props.register_type_usage(ElemType::Int(IntKind::I64), TypeUsage::all());
         props.register_type_usage(ElemType::UInt(UIntKind::U64), TypeUsage::all());
     }
-    if feats.contains(wgpu::Features::SHADER_F64) {
+    if features.contains(wgpu::Features::SHADER_F64) {
         props.register_type_usage(ElemType::Float(FloatKind::F64), TypeUsage::all());
     }
-    if feats.contains(wgpu::Features::SHADER_F16) {
+    if features.contains(wgpu::Features::SHADER_F16) {
         props.register_type_usage(ElemType::Float(FloatKind::F16), TypeUsage::all());
     }
     // Storage buffers only: workgroup memory takes no float atomic.
-    if feats.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC) {
+    if features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC) {
         props.register_atomic_type_usage(
             Type::atomic(ElemType::Float(FloatKind::F32)),
             AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,

@@ -144,7 +144,7 @@ pub fn register_features(
     if register_metal_features(setup, props, comp_options) {
         return;
     }
-    wgsl::register_wgsl_features(&setup.adapter, props, comp_options);
+    wgsl::register_wgsl_features(setup.device.features(), props, comp_options);
 }
 
 /// What the graphics API states of the card behind `adapter`, true whichever compiler the device
