@@ -1124,6 +1124,20 @@ impl Client {
         BufferCreator::new(self).cleanup()
     }
 
+    /// Ask the client to release the memory its own stream can release: what a thread done with
+    /// the device calls, so that its stream's pools keep nothing.
+    ///
+    /// # Guarantees
+    ///
+    /// What the pools of every other stream hold stays there, for their next allocations.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`memory_cleanup`](Self::memory_cleanup).
+    pub fn stream_memory_cleanup(&self) -> Result<(), ServerError> {
+        BufferCreator::new(self).cleanup_stream()
+    }
+
     /// Open a profiling window at the current position of this client's stream.
     ///
     /// Prefer the bracketed [`profile`](Self::profile), which also holds the

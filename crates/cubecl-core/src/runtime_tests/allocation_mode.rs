@@ -60,6 +60,36 @@ pub fn nested_windows_on_a_new_stream_keep_the_outer_window<R: Runtime>(client: 
     .expect("the allocation-mode test thread panicked");
 }
 
+/// A stream's own cleanup empties its pools and leaves the page another stream freed where that
+/// stream's next allocation finds it. Like the tests above, it assumes both threads' stream slots
+/// are unused.
+pub fn a_streams_cleanup_leaves_the_other_streams_pools<R: Runtime>(client: Client) {
+    fn reserved_bytes(client: &Client) -> u64 {
+        let report = client.memory_report(MemoryScope::CurrentStream);
+        let pools = report.streams.iter().map(|it| it.pools.usage());
+        pools.map(|it| it.reserved_bytes).sum()
+    }
+    std::thread::spawn(move || {
+        drop(client.empty(SIZE));
+        let kept = reserved_bytes(&client);
+        let other = client.clone();
+        let left = std::thread::spawn(move || {
+            drop(other.empty(SIZE));
+            other
+                .stream_memory_cleanup()
+                .expect("no stream records a graph");
+            reserved_bytes(&other)
+        });
+        let left = left.join().expect("the other stream's thread panicked");
+
+        assert!(kept > 0, "a freed allocation stays in its stream's pools");
+        assert_eq!(left, 0, "the stream cleaned up holds nothing");
+        assert_eq!(reserved_bytes(&client), kept, "the other one keeps its own");
+    })
+    .join()
+    .expect("the cleanup test thread panicked");
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_allocation_mode {
@@ -81,6 +111,15 @@ macro_rules! testgen_allocation_mode {
             fn nested_windows_on_a_new_stream_keep_the_outer_window() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::allocation_mode::nested_windows_on_a_new_stream_keep_the_outer_window::<
+                    TestRuntime,
+                >(client);
+            }
+
+            #[cfg(not(target_family = "wasm"))]
+            #[$crate::runtime_tests::test_log::test]
+            fn a_streams_cleanup_leaves_the_other_streams_pools() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::allocation_mode::a_streams_cleanup_leaves_the_other_streams_pools::<
                     TestRuntime,
                 >(client);
             }

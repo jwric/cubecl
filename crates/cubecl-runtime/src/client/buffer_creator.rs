@@ -221,6 +221,13 @@ impl<'a> BufferCreator<'a> {
                 })?
         }))
     }
+
+    /// Releases the memory the stream can release.
+    pub fn cleanup_stream(&self) -> Result<(), ServerError> {
+        on_stream(self.client, |server, stream_id| {
+            server.memory_cleanup(stream_id)
+        })
+    }
 }
 
 impl<'a> BufferCreator<'a> {
