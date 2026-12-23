@@ -1141,11 +1141,7 @@ mod custom_channel {
         sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
         time::Duration,
     };
-    use std::{
-        sync::{Arc, OnceLock},
-        thread::Thread,
-        vec::Vec,
-    };
+    use std::{sync::Arc, thread::Thread, vec::Vec};
 
     /// Maximum number of [`Task`] that can be queued.
     pub const CHANNEL_MAX_TASK: usize = 32;
@@ -1156,9 +1152,23 @@ mod custom_channel {
     /// Number of `thread::yield_now` calls after the spin budget is exhausted,
     /// before the server parks.
     const YIELD_BUDGET_SERVER: u32 = 64;
-    /// Longest a parked server waits before it looks at its state again. A
-    /// client that fills a buffer wakes it at once, so this bounds only how
-    /// late it notices a shutdown, never how late it runs work.
+    /// Number of parks of [`PARK_STEP_SERVER`] after the yield budget is
+    /// exhausted, before the server parks until it is woken.
+    ///
+    /// They last about 50 ms, longer than a frame at 24 Hz (41.7 ms), the slowest
+    /// thing that should count as moving: a server that works frame after frame
+    /// parks a step at a time, and one at rest stops waking. This trades a core
+    /// kept out of deep sleep that long after each piece of work against a slow
+    /// first step out of it when the next one comes.
+    ///
+    /// It is a count and not a time: a park lasts as much longer than its step as
+    /// the system's timers are coarse, and one that returns early, woken or for no
+    /// reason, only makes the steps end sooner.
+    pub const PARK_BUDGET_SERVER: u32 = 334;
+    /// Longest the server parks at a time while it steps: soon after work
+    /// ([`PARK_BUDGET_SERVER`]), and once it is asked to stop, for as long as
+    /// clients remain. They may leave a task in a partly filled buffer, which wakes
+    /// no one, and which only the shutdown pads and runs.
     const PARK_STEP_SERVER: Duration = Duration::from_micros(150);
 
     /// The client has the buffer to fill plus we add a factor of two to account for the double
@@ -1179,12 +1189,16 @@ mod custom_channel {
     /// The client-side handle used to enqueue tasks.
     pub struct DeviceClient {
         state: Arc<State>,
+        /// Declared after `state`, so that it is let go of after it: once the last client drops
+        /// this one, no client holds the state.
+        server: Arc<ServerThread>,
     }
 
     impl Clone for DeviceClient {
         fn clone(&self) -> Self {
             Self {
                 state: self.state.clone(),
+                server: self.server.clone(),
             }
         }
     }
@@ -1218,7 +1232,13 @@ mod custom_channel {
                 })
                 .unwrap();
 
-            (Self { state }, thread)
+            let server = Arc::new(ServerThread {
+                thread: thread.thread().clone(),
+                #[cfg(test)]
+                state: Arc::downgrade(&state),
+            });
+
+            (Self { state, server }, thread)
         }
 
         /// Signals the server to run any remaining tasks and stop once every
@@ -1226,6 +1246,7 @@ mod custom_channel {
         /// server keeps draining until the last one is gone.
         pub fn request_shutdown(&self) {
             self.state.shutdown.store(true, Ordering::Release);
+            self.server.wake();
         }
 
         /// Atomically reserves a slot in the buffer and writes the task.
@@ -1242,7 +1263,9 @@ mod custom_channel {
                     let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
                     if index < CHANNEL_MAX_TASK {
                         self.state.init_task_at(index, func);
-                        self.state.enqueued(1);
+                        if self.state.enqueued(1) {
+                            self.server.wake();
+                        }
                         return Ok(());
                     }
                 }
@@ -1261,7 +1284,59 @@ mod custom_channel {
 
         /// Forces a flush by filling the remaining buffer with no-op tasks.
         pub fn flush(&self) {
-            self.state.pad_with_noops();
+            if self.state.pad_with_noops() {
+                self.server.wake();
+            }
+        }
+
+        /// Ends the server's park, whatever it waits for.
+        #[cfg(test)]
+        pub fn wake(&self) {
+            self.server.wake();
+        }
+
+        /// How many times the server parked for a step.
+        #[cfg(test)]
+        pub fn steps(&self) -> usize {
+            self.state.steps.load(Ordering::Acquire)
+        }
+
+        /// How many times the server parked until it is woken.
+        #[cfg(test)]
+        pub fn rests(&self) -> usize {
+            self.state.rests.load(Ordering::Acquire)
+        }
+    }
+
+    /// The server's thread, which the clients share to wake it.
+    ///
+    /// # Guarantees
+    ///
+    /// The server is woken once the last client is gone, when it holds the only reference to its
+    /// state. A client cannot tell from the references that it is the last: two that go at once may
+    /// each still see the other's.
+    struct ServerThread {
+        thread: Thread,
+        /// What the server reads once it is woken, to check what the last client left of it.
+        #[cfg(test)]
+        state: std::sync::Weak<State>,
+    }
+
+    impl ServerThread {
+        /// Ends the server's park, or its next one if it is not parked.
+        fn wake(&self) {
+            self.thread.unpark();
+        }
+    }
+
+    impl Drop for ServerThread {
+        fn drop(&mut self) {
+            #[cfg(test)]
+            assert!(
+                self.state.strong_count() <= 1,
+                "the last client should let go of the state before it wakes the server"
+            );
+            self.wake();
         }
     }
 
@@ -1278,10 +1353,14 @@ mod custom_channel {
         /// Set by [`DeviceClient::request_shutdown`]; the server winds down
         /// once it is set and every client is dropped.
         shutdown: AtomicBool,
-        /// The server's thread, which a client unparks when it fills a buffer.
-        server: OnceLock<Thread>,
         /// Whether the server is parked, or about to be ([`Server::park`]).
         parked: AtomicBool,
+        /// How many times the server parked for a step.
+        #[cfg(test)]
+        steps: core::sync::atomic::AtomicUsize,
+        /// How many times the server parked until it is woken.
+        #[cfg(test)]
+        rests: core::sync::atomic::AtomicUsize,
         /// The CPU the client that last filled a buffer ran on, which the server follows to its
         /// last-level cache ([`ServerPlacement`]).
         issuer_cpu: AtomicU32,
@@ -1296,17 +1375,20 @@ mod custom_channel {
         /// Both sides of the protocol go through here, [`DeviceClient::flush`] and
         /// [`Server::try_shutdown`], so the two copies cannot drift apart.
         ///
+        /// Returns whether the server has to be woken, as [`State::enqueued`] does.
+        ///
         /// `inline` keeps the client side, which is on the submit path, exactly as it was
         /// when the body was spelled out in [`DeviceClient::flush`].
         #[inline]
-        fn pad_with_noops(&self) {
+        #[must_use]
+        fn pad_with_noops(&self) -> bool {
             let index_start =
                 self.available_index
                     .fetch_add(CHANNEL_MAX_TASK as u32, Ordering::Acquire) as usize;
 
             // The queue is already flushed.
             if index_start >= CHANNEL_MAX_TASK {
-                return;
+                return false;
             }
 
             // We clamp the number of no-op to the required amount.
@@ -1321,23 +1403,20 @@ mod custom_channel {
             }
 
             let actual_added = index_end - index_start;
-            self.enqueued(actual_added as u32);
+            self.enqueued(actual_added as u32)
         }
 
-        /// Counts `tasks` more written tasks, and wakes a parked server when
-        /// they fill the buffer: the one moment it has work to run.
-        fn enqueued(&self, tasks: u32) {
+        /// Counts `tasks` more written tasks, and returns whether the server has to be woken:
+        /// they filled the buffer, the one moment it has work to run, and it is parked.
+        #[must_use]
+        fn enqueued(&self, tasks: u32) -> bool {
             let count = self.enqueued_count.fetch_add(tasks, Ordering::SeqCst) + tasks;
-            if count as usize >= CHANNEL_MAX_TASK {
+            let filled = count as usize >= CHANNEL_MAX_TASK;
+            if filled {
                 self.issuer_cpu
                     .store(placement::current_cpu(), Ordering::Relaxed);
             }
-            if count as usize >= CHANNEL_MAX_TASK
-                && self.parked.load(Ordering::SeqCst)
-                && let Some(server) = self.server.get()
-            {
-                server.unpark();
-            }
+            filled && self.parked.load(Ordering::SeqCst)
         }
 
         /// Initializes the task at `index` in the current queue with `func`.
@@ -1395,8 +1474,11 @@ mod custom_channel {
                 available_index: AtomicU32::new(0),
                 enqueued_count: AtomicU32::new(0),
                 shutdown: AtomicBool::new(false),
-                server: OnceLock::new(),
                 parked: AtomicBool::new(false),
+                #[cfg(test)]
+                steps: core::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                rests: core::sync::atomic::AtomicUsize::new(0),
                 issuer_cpu: AtomicU32::new(placement::UNKNOWN_CPU),
                 runner_id,
             });
@@ -1412,8 +1494,6 @@ mod custom_channel {
 
         /// Main execution loop for the device thread.
         fn start(&mut self) {
-            // Before the first park, which only this thread can end early.
-            let _ = self.state.server.set(std::thread::current());
             let mut idle_count: u32 = 0;
             loop {
                 if self.ready_to_execute {
@@ -1445,35 +1525,62 @@ mod custom_channel {
                     if idle_count < SPIN_BUDGET_SERVER + YIELD_BUDGET_SERVER {
                         std::thread::yield_now();
                     } else {
-                        self.park();
+                        self.park(self.park_limit(idle_count));
                     }
                 }
                 idle_count = idle_count.saturating_add(1);
             }
         }
 
-        /// Parks the server thread until a client fills a buffer, or for
-        /// [`PARK_STEP_SERVER`] at most.
+        /// How long the server may park after `idle_count` turns of its loop without work: a
+        /// step soon after it, and while it is asked to stop, else until it is woken.
+        fn park_limit(&self, idle_count: u32) -> Option<Duration> {
+            const STEPPING: u32 = SPIN_BUDGET_SERVER + YIELD_BUDGET_SERVER + PARK_BUDGET_SERVER;
+            let steps = idle_count < STEPPING || self.state.shutdown.load(Ordering::Acquire);
+            steps.then_some(PARK_STEP_SERVER)
+        }
+
+        /// Parks the server thread until what it waits for changes, or for `limit` at most.
+        /// Whoever changes what it waits for wakes it: a client that fills a buffer
+        /// ([`State::enqueued`]), a requested shutdown ([`DeviceClient::request_shutdown`]), and
+        /// the last client as it goes ([`ServerThread`]).
         ///
-        /// A sleep of fixed length here put the server to sleep through a burst
-        /// of work: a host that submits a few kernels, waits on them, then submits
-        /// again finds the server asleep each time, and each buffer it fills waits
-        /// out the rest of the sleep. Parked, the server runs it as soon as the
-        /// client that filled it says so ([`State::enqueued`]).
+        /// Without a limit nothing else wakes it, so a device at rest costs nothing. Either way
+        /// it runs a filled buffer as soon as the client that filled it says so.
         ///
         /// # Notes
         ///
         /// The flag is raised before the queue is read, and the client reads the
         /// flag after it counts its task, both sequentially consistent: either
         /// the server sees the full queue and does not park, or the client sees
-        /// the flag and unparks it. An unpark that lands before the park is kept
-        /// by the thread and ends the park at once.
-        fn park(&self) {
+        /// the flag and wakes it.
+        ///
+        /// The shutdown and the last client wake it whether it is parked or not. A
+        /// wake that lands before the park is kept by the thread and ends the park
+        /// at once, and the server then reads what it was woken for. A task that parks
+        /// this thread may take the wake for its own, but the main loop reads
+        /// everything again between a task and the next park.
+        fn park(&self, limit: Option<Duration>) {
+            #[cfg(test)]
+            self.count_park(limit);
             self.state.parked.store(true, Ordering::SeqCst);
             if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
-                std::thread::park_timeout(PARK_STEP_SERVER);
+                match limit {
+                    Some(step) => std::thread::park_timeout(step),
+                    None => std::thread::park(),
+                }
             }
             self.state.parked.store(false, Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        fn count_park(&self, limit: Option<Duration>) {
+            let parks = match limit {
+                Some(_) => &self.state.steps,
+                None => &self.state.rests,
+            };
+            // Released, so that who sees a park also sees every one before it.
+            parks.fetch_add(1, Ordering::Release);
         }
 
         /// Winds the server down once no more work can arrive.
@@ -1504,7 +1611,8 @@ mod custom_channel {
             }
 
             if self.state.enqueued_count.load(Ordering::Acquire) > 0 {
-                self.state.pad_with_noops();
+                // Nothing to wake: this is the server, about to look at the queue.
+                let _ = self.state.pad_with_noops();
                 return false;
             }
 
@@ -1551,6 +1659,8 @@ mod tests {
     // Only the `cfg(not(miri))` flushing test uses this.
     #[cfg(not(miri))]
     use crate::device::handle::channel::custom_channel::CHANNEL_MAX_TASK;
+    use crate::device::handle::channel::custom_channel::PARK_BUDGET_SERVER;
+    use crate::device::handle::next_test_device_id;
 
     use super::*;
     use std::sync::Arc;
@@ -1614,6 +1724,39 @@ mod tests {
         }
     }
 
+    /// A service that tells how its runner lets go of it.
+    struct Released {
+        told: Option<oneshot::Sender<&'static str>>,
+    }
+
+    impl Released {
+        fn tell(&mut self, how: &'static str) {
+            if let Some(told) = self.told.take() {
+                told.send(how).unwrap();
+            }
+        }
+    }
+
+    impl DeviceService for Released {
+        fn init(_id: DeviceId) -> Self {
+            Self { told: None }
+        }
+
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            Arc::new(())
+        }
+
+        fn leaking(&mut self) {
+            self.tell("leaking");
+        }
+    }
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.tell("dropped");
+        }
+    }
+
     /// A [`MockService`] handle on a device of its own, whose runner is shut down when
     /// the returned value drops.
     fn mock_fixture() -> DeviceFixture<DeviceHandle<MockService, ChannelDeviceHandle>> {
@@ -1621,6 +1764,88 @@ mod tests {
             DeviceHandle::<MockService, ChannelDeviceHandle>::new,
             shutdown_device,
         )
+    }
+
+    /// How a server without work waits for some.
+    #[derive(Clone, Copy, Debug)]
+    enum Waiting {
+        /// It parks for a step at a time.
+        Stepping,
+        /// It parks until it is woken.
+        Resting,
+    }
+
+    impl Waiting {
+        const ALL: [Self; 2] = [Self::Stepping, Self::Resting];
+
+        /// How many times the server of `client` parked this way.
+        fn parks(self, client: &DeviceClient) -> usize {
+            match self {
+                Self::Stepping => client.steps(),
+                Self::Resting => client.rests(),
+            }
+        }
+
+        /// Waits until the server of `client` has parked this way more than `parks` times. It is
+        /// woken out of every step on the way there, for the steps to go by faster.
+        fn reach(self, client: &DeviceClient, parks: usize) {
+            wait_until(|| {
+                let reached = self.parks(client) > parks;
+                if !reached {
+                    client.wake();
+                }
+                reached
+            });
+        }
+
+        /// A client of a server of its own that waits this way, and the server's thread. The
+        /// server is parked, or about to be.
+        fn server(self) -> (DeviceClient, std::thread::JoinHandle<()>) {
+            let (client, thread) = own_server();
+            self.reach(&client, 0);
+            (client, thread)
+        }
+    }
+
+    /// A client of a server of its own, of which no registry holds one, and the server's thread.
+    fn own_server() -> (DeviceClient, std::thread::JoinHandle<()>) {
+        let runner_id = RunnerId {
+            device: next_test_device_id(),
+            stage: DeviceServiceStage::Downstream,
+        };
+        DeviceClient::new(runner_id, || ())
+    }
+
+    /// One more client of the server that runs `S` on `device_id`. A shutdown of the device waits
+    /// for it to drop.
+    fn client_of<S: DeviceService>(device_id: DeviceId) -> DeviceClient {
+        let runner_id = RunnerId {
+            device: device_id,
+            stage: S::stage(),
+        };
+        let runners = RUNNERS.lock();
+        let runner = runners.as_ref().and_then(|runners| runners.get(&runner_id));
+        runner.expect("the service should run").client.clone()
+    }
+
+    /// Waits for a server that has no client left to end.
+    #[track_caller]
+    fn join_ended(thread: std::thread::JoinHandle<()>) {
+        wait_until(|| thread.is_finished());
+        thread.join().expect("the server should not panic");
+    }
+
+    /// Waits for what a server does by itself, and fails if it does not come.
+    #[track_caller]
+    fn wait_until(reached: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !reached() {
+            assert!(
+                start.elapsed() < SHUTDOWN_JOIN_TIMEOUT,
+                "the server should have moved on"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -1730,6 +1955,145 @@ mod tests {
             1,
             "the queued task must run before the runner thread exits"
         );
+    }
+
+    /// A server at rest takes no turn of its loop, in the time a server asked to stop, on which a
+    /// client remains, takes as many as the steps before a rest.
+    #[test]
+    fn test_a_server_at_rest_never_wakes() {
+        let (resting, _thread) = own_server();
+        wait_until(|| resting.rests() > 0);
+        let parks = (resting.steps(), resting.rests());
+
+        let (stopping, _thread) = Waiting::Resting.server();
+        stopping.request_shutdown();
+        let steps = stopping.steps();
+        wait_until(|| stopping.steps() > steps + PARK_BUDGET_SERVER as usize);
+
+        assert_eq!((resting.steps(), resting.rests()), parks);
+    }
+
+    /// Work starts the steps over: a server at rest that is given some steps again before it
+    /// rests.
+    #[test]
+    fn test_a_server_steps_after_work() {
+        let (client, _thread) = own_server();
+        wait_until(|| client.rests() > 0);
+        let (steps, rests) = (client.steps(), client.rests());
+
+        client.enqueue(|| ()).unwrap();
+        client.flush();
+        wait_until(|| client.rests() > rests);
+
+        assert_eq!(client.steps(), steps + PARK_BUDGET_SERVER as usize);
+    }
+
+    /// A buffer filled as the server parks is run, however it parks: no wake is lost.
+    #[test]
+    fn test_a_buffer_filled_as_the_server_parks_is_run() {
+        const ROUNDS: usize = if cfg!(miri) { 4 } else { 500 };
+
+        for waiting in Waiting::ALL {
+            let (client, _thread) = waiting.server();
+            for round in 0..ROUNDS {
+                let parks = waiting.parks(&client);
+                let (sender, ran) = oneshot::channel();
+                client.enqueue(move || sender.send(()).unwrap()).unwrap();
+                client.flush();
+                ran.recv_timeout(SHUTDOWN_JOIN_TIMEOUT)
+                    .unwrap_or_else(|error| panic!("{waiting:?}, round {round}: {error}"));
+                waiting.reach(&client, parks);
+            }
+        }
+    }
+
+    /// A caller that asks for one thing at a time, with pauses in which the server goes to rest,
+    /// is answered every time.
+    #[test]
+    fn test_a_server_asked_again_after_each_rest_answers() {
+        const ROUNDS: usize = if cfg!(miri) { 2 } else { 20 };
+
+        let (client, _thread) = own_server();
+        let mut rests = 0;
+        for round in 0..ROUNDS {
+            wait_until(|| client.rests() > rests);
+            rests = client.rests();
+            let (sender, answer) = oneshot::channel();
+            client.enqueue(move || sender.send(round).unwrap()).unwrap();
+            client.flush();
+
+            assert_eq!(answer.recv_timeout(SHUTDOWN_JOIN_TIMEOUT), Ok(round));
+        }
+    }
+
+    /// A requested shutdown makes a server step though a client remains, whose tasks it has to
+    /// look for from there on.
+    #[test]
+    fn test_a_server_asked_to_stop_steps_while_a_client_remains() {
+        for waiting in Waiting::ALL {
+            let (client, _thread) = waiting.server();
+            let steps = client.steps();
+
+            client.request_shutdown();
+
+            wait_until(|| client.steps() > steps + PARK_BUDGET_SERVER as usize);
+        }
+    }
+
+    /// A task enqueued without a flush once the shutdown is requested runs, though the client
+    /// that left it there remains.
+    #[test]
+    fn test_a_server_asked_to_stop_runs_a_task_a_remaining_client_leaves_queued() {
+        for waiting in Waiting::ALL {
+            let (client, _thread) = waiting.server();
+            client.request_shutdown();
+
+            let (sender, ran) = oneshot::channel();
+            client.enqueue(move || sender.send(()).unwrap()).unwrap();
+
+            ran.recv_timeout(SHUTDOWN_JOIN_TIMEOUT)
+                .unwrap_or_else(|error| panic!("{waiting:?}: {error}"));
+        }
+    }
+
+    /// The last client ends the server without a shutdown, whichever of several it is.
+    #[test]
+    fn test_the_last_of_clients_dropped_at_once_ends_a_parked_server() {
+        const ROUNDS: usize = if cfg!(miri) { 4 } else { 500 };
+        const CLIENTS: usize = 4;
+
+        for waiting in Waiting::ALL {
+            for _ in 0..ROUNDS {
+                let (client, thread) = waiting.server();
+                let start = std::sync::Barrier::new(CLIENTS);
+                std::thread::scope(|scope| {
+                    for client in std::vec![client; CLIENTS] {
+                        let start = &start;
+                        scope.spawn(move || {
+                            start.wait();
+                            drop(client);
+                        });
+                    }
+                });
+
+                join_ended(thread);
+            }
+        }
+    }
+
+    /// The last client ends the server without a shutdown only once the task it enqueued
+    /// without a flush has run.
+    #[test]
+    fn test_the_last_client_leaves_no_task_queued() {
+        for waiting in Waiting::ALL {
+            let (client, thread) = waiting.server();
+            let (sender, ran) = oneshot::channel();
+            client.enqueue(move || sender.send(()).unwrap()).unwrap();
+            drop(client);
+
+            join_ended(thread);
+            assert_eq!(ran.try_recv(), Ok(()), "{waiting:?}");
+        }
     }
 
     /// A handle created for a device that was shut down gets a fresh runner with fresh
@@ -2361,6 +2725,27 @@ mod tests {
         handle.submit(|_| unreachable!("a closed service runs nothing"));
         let refused = handle.submit_blocking(|_| ()).unwrap_err();
         assert!(refused.is_closed(), "{refused:?}");
+    }
+
+    /// A service lets go as the process exits though its server rests: the close wakes it.
+    #[test]
+    fn test_a_service_is_released_while_its_server_rests() {
+        for (release, expected) in [(Release::Drop, "dropped"), (Release::Leak, "leaking")] {
+            let handle = DeviceFixture::new(
+                DeviceHandle::<Released, ChannelDeviceHandle>::new,
+                shutdown_device,
+            );
+            let (sender, told) = oneshot::channel();
+            handle
+                .submit_blocking(|service| service.told = Some(sender))
+                .unwrap();
+            let client = client_of::<Released>(handle.device_id());
+            Waiting::Resting.reach(&client, client.rests());
+
+            close_service::<Released>(*client.runner_id(), release, SHUTDOWN_JOIN_TIMEOUT).unwrap();
+
+            assert_eq!(told.try_recv(), Ok(expected));
+        }
     }
 
     /// Work queued ahead of a close still runs: the close is one more task on the runner, so
