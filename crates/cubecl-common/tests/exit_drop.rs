@@ -1,7 +1,8 @@
-//! A process that exits leaks its device services, and drops the ones that ask for it.
+//! A process that exits leaks its device services, telling each first, and drops the ones that
+//! ask for it.
 //!
 //! The test runs itself again in a child process that starts one service of each kind and
-//! returns, and reads which of them the child dropped from what their drops print.
+//! returns, and reads which of them the child dropped or told from what they print.
 #![cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 
 use cubecl_common::device::{DeviceId, DeviceService, ServerUtilitiesHandle};
@@ -14,12 +15,16 @@ const CHILD: &str = "CUBECL_TEST_EXIT_DROP_CHILD";
 
 const TEST: &str = "a_service_is_dropped_at_exit_only_when_it_asks";
 
-/// A service that prints its drop, and is dropped at exit when `DROPPED`.
+/// A service that prints its drop and that it is told it leaks, and is dropped at exit when `DROPPED`.
 struct Printing<const DROPPED: bool>;
 
 impl<const DROPPED: bool> Printing<DROPPED> {
     fn marker() -> String {
         format!("dropped the service that answers {DROPPED}")
+    }
+
+    fn leaking_marker() -> String {
+        format!("leaking the service that answers {DROPPED}")
     }
 }
 
@@ -41,6 +46,10 @@ impl<const DROPPED: bool> DeviceService for Printing<DROPPED> {
     fn drops_at_exit() -> bool {
         DROPPED
     }
+
+    fn leaking(&mut self) {
+        eprintln!("{}", Self::leaking_marker());
+    }
 }
 
 #[test]
@@ -58,6 +67,14 @@ fn a_service_is_dropped_at_exit_only_when_it_asks() {
     assert!(output.status.success(), "the child failed:\n{stderr}");
     assert!(stderr.contains(&Printing::<true>::marker()), "{stderr}");
     assert!(!stderr.contains(&Printing::<false>::marker()), "{stderr}");
+    assert!(
+        !stderr.contains(&Printing::<true>::leaking_marker()),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&Printing::<false>::leaking_marker()),
+        "{stderr}"
+    );
 }
 
 fn start_services() {

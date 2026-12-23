@@ -83,6 +83,12 @@ pub trait DeviceService: Send + 'static {
     {
         false
     }
+
+    /// Called on the service's runner right before the service is leaked as the process exits:
+    /// stops what other threads do for it with its runtime, whose teardown comes next.
+    ///
+    /// Nothing by default, for a service only its runner works for.
+    fn leaking(&mut self) {}
 }
 
 /// Pipeline stage a [`DeviceService`] runs on. Each stage gets its own runner thread per device,

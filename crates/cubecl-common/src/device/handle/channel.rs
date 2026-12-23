@@ -745,7 +745,7 @@ fn close_service_of<S: DeviceService>(
         device: device_id,
         stage: S::stage(),
     };
-    close_service(runner_id, TypeId::of::<S>(), release, timeout)
+    close_service::<S>(runner_id, release, timeout)
 }
 
 /// Drops `S` on `device_id` and forgets it, so the next handle starts it anew, waiting up to
@@ -765,10 +765,10 @@ fn release_service_of<S: DeviceService>(
         .as_mut()
         .and_then(|registry| registry.channels.remove(&(runner_id, type_id)));
     drop(cached);
-    close_service(runner_id, type_id, Release::Reset, timeout)
+    close_service::<S>(runner_id, Release::Reset, timeout)
 }
 
-/// Closes the service `type_id` on `runner_id` as `release` says, though clients of it remain,
+/// Closes the service `S` on `runner_id` as `release` says, though clients of it remain,
 /// waiting up to `timeout` for the runner to reach the close.
 ///
 /// The close is one more task on the runner, so everything queued ahead of it runs first, and
@@ -776,9 +776,8 @@ fn release_service_of<S: DeviceService>(
 /// no caller is left waiting. The runner keeps serving its other services, which may belong to
 /// another runtime on a colliding [`DeviceId`]. A runner never started, or already gone, has
 /// nothing to close.
-fn close_service(
+fn close_service<S: DeviceService>(
     runner_id: RunnerId,
-    type_id: TypeId,
     release: Release,
     timeout: Duration,
 ) -> Result<(), ServiceCloseError> {
@@ -791,12 +790,12 @@ fn close_service(
         None => return Ok(()),
     };
     if is_device_runner_thread(&runner_id) {
-        return remove_service(type_id, release);
+        return remove_service::<S>(release);
     }
 
     let (sender, recv) = oneshot::channel();
     let close = move || {
-        let _ = sender.send(remove_service(type_id, release));
+        let _ = sender.send(remove_service::<S>(release));
     };
     if client.enqueue(close).is_err() {
         return Ok(());
@@ -811,10 +810,10 @@ fn close_service(
     }
 }
 
-/// Takes the service `type_id` out of this runner thread and releases it as `release` says.
-fn remove_service(type_id: TypeId, release: Release) -> Result<(), ServiceCloseError> {
+/// Takes the service `S` out of this runner thread and releases it as `release` says.
+fn remove_service<S: DeviceService>(release: Release) -> Result<(), ServiceCloseError> {
     let open = STATES.with(|states| match states.try_borrow_mut() {
-        Ok(mut map) => Ok(release.take_from(&mut map, type_id)),
+        Ok(mut map) => Ok(release.take_from(&mut map, TypeId::of::<S>())),
         Err(_) => Err(ServiceCloseError::new(
             "a service cannot be closed from inside a call on its own runner".into(),
         )),
@@ -822,9 +821,20 @@ fn remove_service(type_id: TypeId, release: Release) -> Result<(), ServiceCloseE
     // Released once the map is: dropping a service may call another one on this thread.
     match release {
         Release::Drop | Release::Reset => drop(open),
-        Release::Leak => core::mem::forget(open),
+        Release::Leak => leak::<S>(open),
     }
     Ok(())
+}
+
+/// Leaks the service `S` that `open` holds, once it [stopped](DeviceService::leaking) what other
+/// threads do for it.
+fn leak<S: DeviceService>(mut open: Option<ServiceSlot>) {
+    if let Some(ServiceSlot::Open(state)) = &mut open
+        && let Some(service) = state.get_mut().downcast_mut::<S>()
+    {
+        service.leaking();
+    }
+    core::mem::forget(open);
 }
 
 /// Waits for `thread` to exit, giving up after [`SHUTDOWN_JOIN_TIMEOUT`].
