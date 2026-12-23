@@ -1582,6 +1582,7 @@ dependencies = [
  "paste",
  "pliron",
  "renderdoc",
+ "serde",
  "test-log",
  "thiserror 2.0.21",
  "tracel-ash",

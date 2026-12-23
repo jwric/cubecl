@@ -82,6 +82,7 @@ derive_more = { workspace = true }
 half = { workspace = true }
 itertools = { workspace = true }
 pliron = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 tracy-client = { workspace = true, optional = true }
 

@@ -26,6 +26,7 @@ use cubecl_server::compiler::{ArtifactCompiler, ArtifactId, CompilationRecording
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_units};
+use serde::{Deserialize, Serialize};
 
 use super::pipelines::MetadataLayout;
 
@@ -61,6 +62,17 @@ impl<C> WgpuArtifactCompiler<C> {
     }
 }
 
+/// The WGSL of a kernel as the compilation store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgslCacheEntry {
+    pub entrypoint_name: String,
+    pub source: String,
+    /// How the shader accesses each buffer it takes, by position.
+    pub buffers: Vec<Visibility>,
+    /// What the kernel does with each of them, by position.
+    pub io: Option<Arc<[BufferIOAttr]>>,
+}
+
 /// A compiled shader and what building and launching its pipeline needs.
 pub struct WgpuArtifact {
     pub entrypoint_name: String,
@@ -70,6 +82,10 @@ pub struct WgpuArtifact {
     /// The tag of the language `source` is written in.
     pub lang: &'static str,
     pub repr: Option<AutoRepresentation>,
+    /// The bindings of the pipeline's layout and the bytes of its
+    /// immediates; `None` for a precompiled shader, whose layout the device
+    /// derives.
+    pub bindings: Option<(Vec<Visibility>, usize)>,
     pub compiler_info: CompilerInfo,
     pub io: Option<Arc<[BufferIOAttr]>>,
     /// The pipeline finalizing built from it; `None` for one read from the
@@ -127,6 +143,9 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
             entrypoint_name: lowered.entrypoint_name,
             source: lowered.source,
             lang: compiler.lang_tag(),
+            bindings: repr
+                .as_ref()
+                .map(|repr| bindings(repr.as_ref(), id.variant)),
             repr,
             compiler_info,
             io,
@@ -134,6 +153,22 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         };
         artifact.pipeline = Some(self.build(id, &artifact)?);
         Ok(artifact)
+    }
+}
+
+/// The bindings of the shader `repr` describes, laid out for `metadata`, and the bytes of its
+/// immediates.
+#[allow(unused_variables)]
+fn bindings(repr: AutoRepresentationRef<'_>, metadata: MetadataLayout) -> (Vec<Visibility>, usize) {
+    match repr {
+        AutoRepresentationRef::Wgsl(repr) => wgsl::bindings(&repr.buffers, metadata),
+        #[cfg(all(feature = "msl", target_os = "macos"))]
+        AutoRepresentationRef::Msl(repr) => metal::bindings(repr, metadata),
+        // No device takes the text a build for another platform compiled.
+        #[cfg(all(feature = "msl", not(target_os = "macos")))]
+        AutoRepresentationRef::Msl(_) => (Vec::new(), 0),
+        #[cfg(feature = "spirv")]
+        AutoRepresentationRef::SpirV(repr) => vulkan::bindings(repr),
     }
 }
 
@@ -152,7 +187,8 @@ impl<C> WgpuArtifactCompiler<C> {
             ModuleSource::resolve(repr, artifact.lang, &artifact.source)?,
             id.kernel.mode(),
         )?;
-        let pipeline = self.create_pipeline(&artifact.entrypoint_name, repr, module, id.variant)?;
+        let bindings = artifact.bindings.clone();
+        let pipeline = self.create_pipeline(&artifact.entrypoint_name, bindings, module)?;
         Ok(WgpuCompiledKernel {
             pipeline,
             compiler_info: artifact.compiler_info,
@@ -267,23 +303,12 @@ impl<C> WgpuArtifactCompiler<C> {
         }
     }
 
-    #[allow(unused_variables)]
     fn create_pipeline(
         &self,
         entrypoint_name: &str,
-        repr: Option<AutoRepresentationRef<'_>>,
+        bindings_info: Option<(Vec<Visibility>, usize)>,
         module: ShaderModule,
-        metadata: MetadataLayout,
     ) -> Result<Arc<ComputePipeline>, CompilationError> {
-        let bindings_info = match repr {
-            Some(AutoRepresentationRef::Wgsl(repr)) => Some(wgsl::bindings(repr, metadata)),
-            #[cfg(all(feature = "msl", target_os = "macos"))]
-            Some(AutoRepresentationRef::Msl(repr)) => Some(metal::bindings(repr, metadata)),
-            #[cfg(feature = "spirv")]
-            Some(AutoRepresentationRef::SpirV(repr)) => Some(vulkan::bindings(repr)),
-            _ => None,
-        };
-
         let create = || {
             let layout = bindings_info.map(|(bindings, immediate_size)| {
                 if !bindings.is_empty() {

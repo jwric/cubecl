@@ -1,18 +1,19 @@
-//! The half of wgpu's compilation that needs the server: the SPIR-V store,
-//! and the pipelines it hands out.
+//! The half of wgpu's compilation that needs the server: the stores of SPIR-V
+//! and WGSL, and the pipelines it hands out.
 
 #[cfg(feature = "spirv")]
 use alloc::sync::Arc;
 
-use crate::{WgpuCompiledKernel, WgpuCompiler};
+use crate::backend::wgsl;
+use crate::{AutoRepresentation, CompilerInfo, WgpuCompiledKernel, WgpuCompiler};
 use cubecl_core::server::MetadataBindingInfo;
 #[cfg(feature = "spirv")]
 use cubecl_environment::persistence::Store;
-use cubecl_server::compiler::{ArtifactId, CompilationError, CompilationTarget};
+use cubecl_server::compiler::{ArtifactId, ArtifactStore, CompilationError, CompilationTarget};
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{KernelCacheKey, store_compiled};
 
-use super::artifact::{WgpuArtifact, WgpuArtifactCompiler};
+use super::artifact::{WgpuArtifact, WgpuArtifactCompiler, WgslCacheEntry};
 
 /// What a launch's metadata binding is, as far as the pipeline layout that
 /// receives it is concerned: the part of a launch, beyond its kernel, that a
@@ -41,11 +42,15 @@ impl From<&MetadataBindingInfo> for MetadataLayout {
     }
 }
 
-/// Builds wgpu pipelines for one device, from the SPIR-V store when it holds
-/// the kernel and from [`WgpuArtifactCompiler`] when it does not.
+/// Builds wgpu pipelines for one device, from the store of the language it
+/// takes when that holds the kernel and from [`WgpuArtifactCompiler`] when it
+/// does not.
 #[derive(Debug)]
 pub(crate) struct WgpuPipelines<C> {
     compiler: WgpuArtifactCompiler<C>,
+    /// WGSL kept between runs, which saves the compilation to WGSL; the
+    /// device still builds the pipeline from it.
+    wgsl_store: ArtifactStore<WgslCacheEntry>,
     #[cfg(feature = "spirv")]
     spirv_store: Option<Store<KernelCacheKey, cubecl_spirv::SpirvCacheEntry>>,
     /// What the SPIR-V store's keys are scoped by beside the kernel: SPIR-V
@@ -60,6 +65,7 @@ impl<C> WgpuPipelines<C> {
     /// Pipelines built by `compiler`'s device, with nothing built yet.
     pub fn new(
         compiler: WgpuArtifactCompiler<C>,
+        wgsl_store: ArtifactStore<WgslCacheEntry>,
         #[cfg(feature = "spirv")] spirv_store: Option<
             Store<KernelCacheKey, cubecl_spirv::SpirvCacheEntry>,
         >,
@@ -67,6 +73,7 @@ impl<C> WgpuPipelines<C> {
     ) -> Self {
         Self {
             compiler,
+            wgsl_store,
             #[cfg(feature = "spirv")]
             spirv_store,
             #[cfg(feature = "spirv")]
@@ -74,6 +81,62 @@ impl<C> WgpuPipelines<C> {
             #[cfg(feature = "spirv")]
             built_by: cubecl_environment::environment::BuildStamp::current(),
         }
+    }
+}
+
+impl<C> WgpuPipelines<C> {
+    fn stored_wgsl(&mut self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
+        let entry = self.wgsl_store.take(&id.kernel)?;
+        Some(WgpuArtifact {
+            entrypoint_name: entry.entrypoint_name,
+            source: entry.source,
+            lang: "wgsl",
+            repr: None,
+            bindings: Some(wgsl::bindings(&entry.buffers, id.variant)),
+            compiler_info: CompilerInfo::WGSL,
+            io: entry.io,
+            pipeline: None,
+        })
+    }
+
+    #[cfg(feature = "spirv")]
+    fn stored_spirv(&mut self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
+        use crate::{ParamsTransfer, backend::vulkan};
+
+        let key =
+            KernelCacheKey::new(&id.kernel, self.built_by).in_variant(self.properties_hash.into());
+        let entry = self.spirv_store.as_mut()?.remove(&key)?;
+        log::trace!("Using SPIR-V cache");
+
+        let params_transfer = match entry.kernel.immediate_size {
+            Some(_) => ParamsTransfer::Immediate,
+            None => ParamsTransfer::Uniform,
+        };
+        Some(WgpuArtifact {
+            entrypoint_name: entry.entrypoint_name,
+            // SPIR-V reaches the device as an assembled module, never as text.
+            source: String::new(),
+            lang: "spv",
+            io: entry.kernel.io.clone().map(Arc::from),
+            bindings: Some(vulkan::bindings(&entry.kernel)),
+            repr: Some(AutoRepresentation::SpirV(entry.kernel)),
+            compiler_info: CompilerInfo::Vulkan { params_transfer },
+            pipeline: None,
+        })
+    }
+
+    #[cfg(feature = "spirv")]
+    fn store_spirv(
+        &mut self,
+        id: &ArtifactId<MetadataLayout>,
+        entry: cubecl_spirv::SpirvCacheEntry,
+    ) -> bool {
+        let Some(store) = self.spirv_store.as_mut() else {
+            return false;
+        };
+        let key =
+            KernelCacheKey::new(&id.kernel, self.built_by).in_variant(self.properties_hash.into());
+        store_compiled(store, key, entry)
     }
 }
 
@@ -85,44 +148,16 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
         &self.compiler
     }
 
-    /// WGSL is compiled by the driver on every run, so without the SPIR-V
-    /// store there is nothing persisted for a switch to invalidate.
     fn persists(&self) -> bool {
-        #[cfg(feature = "spirv")]
-        return self.spirv_store.is_some();
-        #[cfg(not(feature = "spirv"))]
-        return false;
+        self.wgsl_store.persists()
     }
 
-    #[allow(unused_variables)]
     fn stored(&mut self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
-        #[cfg(not(feature = "spirv"))]
-        return None;
-
         #[cfg(feature = "spirv")]
-        {
-            use crate::{AutoRepresentation, CompilerInfo, ParamsTransfer};
-
-            let key = KernelCacheKey::new(&id.kernel, self.built_by)
-                .in_variant(self.properties_hash.into());
-            let entry = self.spirv_store.as_mut()?.remove(&key)?;
-            log::trace!("Using SPIR-V cache");
-
-            let params_transfer = match entry.kernel.immediate_size {
-                Some(_) => ParamsTransfer::Immediate,
-                None => ParamsTransfer::Uniform,
-            };
-            Some(WgpuArtifact {
-                entrypoint_name: entry.entrypoint_name,
-                // SPIR-V reaches the device as an assembled module, never as text.
-                source: String::new(),
-                lang: "spv",
-                io: entry.kernel.io.clone().map(Arc::from),
-                repr: Some(AutoRepresentation::SpirV(entry.kernel)),
-                compiler_info: CompilerInfo::Vulkan { params_transfer },
-                pipeline: None,
-            })
+        if let Some(artifact) = self.stored_spirv(id) {
+            return Some(artifact);
         }
+        self.stored_wgsl(id)
     }
 
     /// The pipeline finalizing built, or, for an artifact read from the
@@ -138,31 +173,31 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
         }
     }
 
-    /// Only a SPIR-V kernel is stored: any other build changes nothing.
-    #[allow(unused_variables)]
+    /// A shader that came precompiled, and Metal's text, are not stored.
     fn store(
         &mut self,
         id: &ArtifactId<MetadataLayout>,
         artifact: WgpuArtifact,
         _source: Option<&str>,
     ) -> bool {
-        #[cfg(not(feature = "spirv"))]
-        return false;
-
-        #[cfg(feature = "spirv")]
-        {
-            let (Some(store), Some(crate::AutoRepresentation::SpirV(kernel))) =
-                (self.spirv_store.as_mut(), artifact.repr)
-            else {
-                return false;
-            };
-            let key = KernelCacheKey::new(&id.kernel, self.built_by)
-                .in_variant(self.properties_hash.into());
-            store_compiled(
-                store,
-                key,
+        match artifact.repr {
+            Some(AutoRepresentation::Wgsl(repr)) => {
+                let entry = WgslCacheEntry {
+                    entrypoint_name: artifact.entrypoint_name,
+                    source: artifact.source,
+                    buffers: repr.buffers,
+                    io: artifact.io,
+                };
+                self.wgsl_store.keep(&id.kernel, entry, None)
+            }
+            #[cfg(feature = "spirv")]
+            Some(AutoRepresentation::SpirV(kernel)) => self.store_spirv(
+                id,
                 cubecl_spirv::SpirvCacheEntry::new(artifact.entrypoint_name, kernel),
-            )
+            ),
+            #[cfg(feature = "msl")]
+            Some(AutoRepresentation::Msl(_)) => false,
+            None => false,
         }
     }
 }

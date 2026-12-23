@@ -1,4 +1,4 @@
-use cubecl_core::{Compiler, prelude::Visibility};
+use cubecl_core::prelude::Visibility;
 use cubecl_core::{
     WgpuCompilationOptions,
     ir::{ElemType, UIntKind},
@@ -6,14 +6,12 @@ use cubecl_core::{
 use cubecl_ir::{DeviceProperties, Type};
 use wgpu::Features;
 
-use crate::WgslCompiler;
 use crate::compute::pipelines::MetadataLayout;
 
-pub fn bindings(
-    repr: &<WgslCompiler as Compiler>::Representation,
-    metadata: MetadataLayout,
-) -> (Vec<Visibility>, usize) {
-    let mut bindings = repr.buffers.clone();
+/// The bindings of a shader that takes `buffers`, laid out for `metadata`, and the bytes of its
+/// immediates.
+pub fn bindings(buffers: &[Visibility], metadata: MetadataLayout) -> (Vec<Visibility>, usize) {
+    let mut bindings = buffers.to_vec();
     if metadata != MetadataLayout::Absent {
         bindings.push(Visibility::Read);
     }

@@ -32,9 +32,9 @@ use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
 #[cfg(not(target_family = "wasm"))]
 use cubecl_server::command::PeerLaunch;
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
 #[cfg(feature = "spirv")]
-use cubecl_server::compiler::{ArtifactRoot, compilation_store};
+use cubecl_server::compiler::compilation_store;
+use cubecl_server::compiler::{ArtifactId, ArtifactRoot, ArtifactStore, KernelLoader};
 use cubecl_server::memory_management::{
     Cleanup, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
     relocation::{DeviceRelocator, RelocationReason},
@@ -145,7 +145,6 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         utilities: ServerUtilities,
         captures: DeviceCaptures,
     ) -> Self {
-        #[cfg(feature = "spirv")]
         let adapter_info = device.adapter_info();
         let backend_scheduler = WgpuTaskEnqueuer::new(
             device.clone(),
@@ -171,6 +170,15 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         );
         let pipelines = WgpuPipelines::new(
             compiler,
+            // The WGSL is emitted from the device's properties, so they are
+            // part of what keeps one device's from another.
+            ArtifactStore::new(
+                ArtifactRoot::Wgsl,
+                format!(
+                    "wgsl_{}_{}_{:016x}",
+                    adapter_info.vendor, adapter_info.device, utilities.properties_hash
+                ),
+            ),
             #[cfg(feature = "spirv")]
             compilation_store(
                 ArtifactRoot::Vulkan,
