@@ -40,7 +40,7 @@ impl From<ProcessMode> for PageMapping {
     /// uses because it runs.
     fn from(mode: ProcessMode) -> Self {
         match mode.stream_mode() {
-            StreamMode::Discard => Self::Lazy,
+            StreamMode::Discard | StreamMode::Gather => Self::Lazy,
             StreamMode::Execute => Self::Eager,
         }
     }

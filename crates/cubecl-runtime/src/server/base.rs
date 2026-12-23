@@ -1,4 +1,4 @@
-use super::{CaptureStatus, DeviceCaptures, Handle};
+use super::{CaptureStatus, DeviceCaptures, GatheredKernel, GatheredStep, Handle};
 use crate::kernel::BufferIOAttr;
 use crate::storage::HostImport;
 use crate::{
@@ -985,6 +985,25 @@ pub trait Server:
     /// its launch had compiled it. A no-op by default, for a server that
     /// queues nothing.
     fn compile_queued(&mut self) {}
+
+    /// Takes the kernels the [`LaunchMode::Gather`] launches of `stream_id` gathered since the
+    /// last call, in the order they were launched, each once, without those loaded already.
+    ///
+    /// None by default, for a server that gathers nothing.
+    fn take_gathered(&mut self, stream_id: StreamId) -> Vec<GatheredKernel> {
+        let _ = stream_id;
+        Vec::new()
+    }
+
+    /// Does for `kernel`, which this server gathered, what only the server can, the store and
+    /// the load, and answers what the calling thread does next.
+    ///
+    /// Compiles nothing itself. [`GatheredStep::Done`] by default, for a server that gathers
+    /// nothing.
+    fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        let _ = kernel;
+        GatheredStep::Done
+    }
 
     /// Prepare `stream_id` for an upcoming graph capture, before the work is
     /// planned: each planning run grows the pools to what the recorded run

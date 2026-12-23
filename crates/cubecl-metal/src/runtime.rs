@@ -119,6 +119,10 @@ impl DeviceService for MetalServer {
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities.clone() as ServerUtilitiesHandle
     }
+
+    fn leaking(&mut self) {
+        self.close_gathered();
+    }
 }
 
 impl Runtime for MetalRuntime {

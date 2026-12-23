@@ -3,6 +3,7 @@
 //! once; [`CompilationTarget`] only where the server does, since it holds the
 //! compilation store and loads on the server's context.
 
+use alloc::sync::Arc;
 use core::fmt::Debug;
 use core::hash::Hash;
 
@@ -29,8 +30,9 @@ pub struct ArtifactId<V> {
 /// chance between them to reuse an artifact already finalized. A backend
 /// whose device lets several threads create objects at once may use it here.
 ///
-/// `Sync` because it is shared by every thread compiling at once.
-pub trait ArtifactCompiler: Sync {
+/// Shared by every thread compiling at once, some of which are the caller's own
+/// and go on while the server serves.
+pub trait ArtifactCompiler: Send + Sync + 'static {
     /// See [`ArtifactId::variant`].
     type Variant: Clone + Eq + Hash + Debug + Send + Sync;
     /// A kernel lowered by cubecl's compiler for this backend, not yet
@@ -109,15 +111,16 @@ pub type ArtifactOf<T> = <<T as CompilationTarget>::Compiler as ArtifactCompiler
 
 /// The half of a backend's compilation that runs only where the server does:
 /// the compilation store, and the loads on the server's context.
-pub trait CompilationTarget {
+pub trait CompilationTarget: 'static {
     /// The half that may run on any thread.
     type Compiler: ArtifactCompiler;
     /// What a launch dispatches. Cloned on every launch, so it should be
     /// handles and shared pointers.
     type Loaded: Clone;
 
-    /// The half that may run on any thread.
-    fn compiler(&self) -> &Self::Compiler;
+    /// The half that may run on any thread, which a thread holds while it
+    /// compiles beside the server.
+    fn compiler(&self) -> &Arc<Self::Compiler>;
 
     /// Whether artifacts are kept between runs, which is what binds the
     /// loaded kernels to the active environment: a switch replaces the store

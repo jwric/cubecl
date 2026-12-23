@@ -114,7 +114,7 @@ impl ArtifactCompiler for CpuArtifactCompiler {
 /// Compiles kernels for the CPU and loads them.
 #[derive(Debug)]
 pub struct CpuKernelCompiler {
-    compiler: CpuArtifactCompiler,
+    compiler: Arc<CpuArtifactCompiler>,
     #[cfg(compilation_cache)]
     store: ArtifactStore<CpuCacheEntry>,
 }
@@ -131,7 +131,7 @@ impl CpuKernelCompiler {
             options.keep_object = store.is_enabled();
         }
         Self {
-            compiler: CpuArtifactCompiler::new(options),
+            compiler: Arc::new(CpuArtifactCompiler::new(options)),
             #[cfg(compilation_cache)]
             store,
         }
@@ -142,7 +142,7 @@ impl CompilationTarget for CpuKernelCompiler {
     type Compiler = CpuArtifactCompiler;
     type Loaded = CpuCompiledKernel;
 
-    fn compiler(&self) -> &Self::Compiler {
+    fn compiler(&self) -> &Arc<Self::Compiler> {
         &self.compiler
     }
 

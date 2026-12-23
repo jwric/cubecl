@@ -10,6 +10,7 @@ use cubecl_server::kernel::BufferIOAttr;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLSize};
+use std::sync::Arc;
 
 /// A compute pipeline and what launching it needs.
 #[derive(Debug, Clone)]
@@ -39,7 +40,7 @@ impl MetalCompiledKernel {
 /// kernel and from [`MetalArtifactCompiler`] when it does not.
 #[derive(Debug)]
 pub(crate) struct MetalPipelines {
-    compiler: MetalArtifactCompiler,
+    compiler: Arc<MetalArtifactCompiler>,
     /// MSL kept between runs, which saves the compilation to MSL; the
     /// driver still builds the library from it.
     msl_store: ArtifactStore<MslCacheEntry>,
@@ -54,7 +55,7 @@ impl MetalPipelines {
         let device_key = compiler.device().name().to_string();
 
         Self {
-            compiler,
+            compiler: Arc::new(compiler),
             msl_store: ArtifactStore::new(ArtifactRoot::Metal, format!("msl_{device_key}")),
         }
     }
@@ -64,7 +65,7 @@ impl CompilationTarget for MetalPipelines {
     type Compiler = MetalArtifactCompiler;
     type Loaded = MetalCompiledKernel;
 
-    fn compiler(&self) -> &MetalArtifactCompiler {
+    fn compiler(&self) -> &Arc<MetalArtifactCompiler> {
         &self.compiler
     }
 

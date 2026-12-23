@@ -1,18 +1,24 @@
 //! The kernels a device has loaded, and the one path that loads more.
 
+mod shared_job;
+
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use cubecl_common::hash::StableHash;
 use cubecl_common::profile::Instant;
 use cubecl_environment::collections::{HashMap, HashSet};
 use cubecl_environment::environment::{BuildStamp, UsedContent, WorkUses};
+use cubecl_environment::stream::StreamId;
 use cubecl_runtime::execution::{
     KernelHandling, KernelOutcome, KernelRegistration, LaunchPurpose, SettledKernel,
     StatisticsRecorder,
 };
 use cubecl_runtime::id::KernelId;
+use cubecl_runtime::server::{GatheredKernel, GatheredStep};
+use shared_job::{SharedJob, Taken};
 
 use super::{
     ArtifactCompiler, ArtifactId, BatchOutcome, CompilationBatchRecording, CompilationError,
@@ -38,6 +44,11 @@ use crate::server::LaunchError;
 /// [parallelism](crate::config::compilation::CompilationConfig::parallelism),
 /// each taking the next kernel as it finishes one. However long the queue,
 /// it compiles in one phase that lasts about as long as its slowest kernel.
+///
+/// A queue compiles on the server's thread, which nothing else then runs on.
+/// Kernels can instead be [gathered](Self::gather) for threads of the
+/// caller's, which compile them while the server goes on: it is asked only
+/// to look one up in the store and to load it.
 pub struct KernelLoader<T: CompilationTarget> {
     target: T,
     loaded: CompilationCache<ArtifactId<VariantOf<T>>, LoadedKernel<T::Loaded>>,
@@ -48,6 +59,12 @@ pub struct KernelLoader<T: CompilationTarget> {
     work: Option<WorkUses<StableHash>>,
     /// The kernels queued and not compiled yet.
     queue: KernelQueue<VariantOf<T>>,
+    /// The kernels each stream gathered since its batch was last taken, in
+    /// the order they were launched.
+    gathering: HashMap<StreamId, Vec<Arc<SharedJob<T>>>>,
+    /// The kernels gathered and not loaded yet, whichever batches hold them:
+    /// one no batch holds any more was never started.
+    gathered: HashMap<ArtifactId<VariantOf<T>>, Weak<SharedJob<T>>>,
     /// Why each queued kernel of the latest batch that failed to compile
     /// failed, until its own launch reports it: the launch is where the
     /// failure has outputs to carry, and compiling the kernel again there
@@ -84,6 +101,8 @@ impl<T: CompilationTarget> KernelLoader<T> {
             loaded,
             work,
             queue: KernelQueue::new(),
+            gathering: HashMap::new(),
+            gathered: HashMap::new(),
             failed: HashMap::new(),
             parallelism: config.compilation.parallelism(),
             spill_refusal: SpillRefusal {
@@ -99,9 +118,15 @@ impl<T: CompilationTarget> KernelLoader<T> {
         self.loaded.get(id).map(|loaded| &loaded.kernel)
     }
 
+    /// Whether a launch of `id` finds its kernel loaded.
+    pub fn is_loaded(&mut self, id: &ArtifactId<VariantOf<T>>) -> bool {
+        self.loaded.contains(id)
+    }
+
     /// The kernel loaded for `kernel`, under `id`, loading it first if it is
     /// not. A kernel is about to execute, so every queued kernel is compiled
-    /// first — together with this one when it needs compiling.
+    /// first — together with this one when it needs compiling. One a thread is
+    /// compiling, [gathered](Self::gather) earlier, is waited for, and no other.
     ///
     /// `id` is `kernel`'s, with what the launch adds to it: the launch already
     /// built the kernel's id, and building it again on every launch costs. A
@@ -237,6 +262,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
                     asked.purpose = asked.purpose.joined(queued.purpose);
                     queued.registration.take()
                 }
+                None if self.is_gathered(&asked.id) => None,
                 None => KernelRegistration::register(),
             };
             asked
@@ -282,8 +308,122 @@ impl<T: CompilationTarget> KernelLoader<T> {
             return;
         }
         self.failed.remove(&id);
-        self.queue
-            .push(id, kernel, KernelRegistration::register(), purpose);
+        // A gathered kernel is registered already.
+        let registration = match self.is_gathered(&id) {
+            true => None,
+            false => KernelRegistration::register(),
+        };
+        self.queue.push(id, kernel, registration, purpose);
+    }
+
+    /// Gathers `kernel` under `variant` for the batch `stream` gathers, to be
+    /// compiled by the threads that hold the batch. One already loaded or in
+    /// the batch is left alone; one another batch gathered is shared with it;
+    /// one that failed is tried again, its failure dropped.
+    pub fn gather(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        variant: VariantOf<T>,
+        stream: StreamId,
+        logger: &Arc<ServerLogger>,
+    ) {
+        let id = ArtifactId {
+            kernel: kernel.id(),
+            variant,
+        };
+        if LaunchPurpose::running().is_works()
+            && let Some(work) = self.work.as_mut()
+        {
+            work.record(&id.kernel.stable_hash());
+        }
+        let batch = self.gathering.entry(stream).or_default();
+        if self.loaded.contains(&id) || batch.iter().any(|shared| *shared.id() == id) {
+            return;
+        }
+        self.failed.remove(&id);
+        let shared = match self.gathered.get(&id).and_then(Weak::upgrade) {
+            Some(shared) => shared,
+            None => {
+                // A queued kernel is registered already.
+                let registration = match self.queue.contains(&id) {
+                    true => None,
+                    false => KernelRegistration::register(),
+                };
+                let shared = Arc::new(SharedJob::new(
+                    id.clone(),
+                    kernel,
+                    &self.target,
+                    logger.clone(),
+                    registration,
+                ));
+                self.gathered.insert(id, Arc::downgrade(&shared));
+                shared
+            }
+        };
+        batch.push(shared);
+    }
+
+    /// Takes the batch `stream` gathered.
+    pub fn take_gathered(&mut self, stream: StreamId) -> Vec<GatheredKernel> {
+        self.gathered.retain(|_, shared| shared.strong_count() > 0);
+        let batch = self.gathering.remove(&stream).unwrap_or_default();
+        batch
+            .into_iter()
+            .map(|shared| -> GatheredKernel { shared })
+            .collect()
+    }
+
+    /// Takes `kernel`, gathered here, as far as the server alone can: looks it
+    /// up in the store, or loads and stores what a thread compiled. Answers
+    /// what the thread asking does next.
+    pub fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        let shared: &dyn core::any::Any = &**kernel;
+        let shared: &SharedJob<T> = shared
+            .downcast_ref()
+            .expect("a gathered kernel should come back to the loader that gathered it");
+        let paused = match shared.take() {
+            Taken::Job(paused) => *paused,
+            Taken::ByThread => return GatheredStep::Wait,
+            Taken::ByServer => return GatheredStep::Done,
+        };
+        let mut job = shared.resume(paused);
+        job.look_up(&mut self.target);
+        job.reuse(&mut self.target, &mut HashSet::new());
+        job.settle();
+        if job.is_to_compile() {
+            shared.leave(job.pause());
+            return GatheredStep::Compile;
+        }
+        self.gathered.remove(shared.id());
+        let outcome = job.load(&mut self.target, self.spill_refusal);
+        self.keep(outcome);
+        GatheredStep::Done
+    }
+
+    /// Takes every gathered kernel back, waiting for those a thread is
+    /// compiling: no thread is in the driver for this loader once it returns,
+    /// nor goes back to it.
+    pub fn close_gathered(&mut self) {
+        self.gathering.clear();
+        for shared in self.gathered.drain().filter_map(|(_, it)| it.upgrade()) {
+            core::mem::drop(shared.claim());
+        }
+    }
+
+    /// Whether a batch holds the kernel `id`, not loaded yet.
+    fn is_gathered(&self, id: &ArtifactId<VariantOf<T>>) -> bool {
+        self.gathered
+            .get(id)
+            .is_some_and(|shared| shared.strong_count() > 0)
+    }
+
+    /// What was done of the kernel `id` where a batch gathered it, waiting for
+    /// the thread compiling it; `None` when none holds it.
+    fn claim_gathered(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<PausedJob<T>> {
+        if self.gathered.is_empty() {
+            return None;
+        }
+        self.gathered.remove(id)?.upgrade()?.claim()
     }
 
     /// Keeps a loaded kernel, or the reason it failed.
@@ -315,7 +455,14 @@ impl<T: CompilationTarget> KernelLoader<T> {
         logger: &ServerLogger,
     ) -> Vec<JobOutcome<T>> {
         let batch = CompilationBatchRecording::new();
-        let mut jobs: Vec<Job<'_, T>> = requests.into_iter().map(Job::new).collect();
+        // One gathered goes on from where its batch left it.
+        let mut jobs: Vec<Job<'_, T>> = requests
+            .into_iter()
+            .map(|request| {
+                let done = self.claim_gathered(&request.id);
+                Job::new(request, done)
+            })
+            .collect();
         let jobs_len = jobs.len();
 
         for job in jobs.iter_mut() {
@@ -328,7 +475,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
 
         let compiler = self.target.compiler();
         let mut stored: Vec<&mut Job<'_, T>> =
-            jobs.iter_mut().filter(|job| !job.is_missing()).collect();
+            jobs.iter_mut().filter(|job| job.is_to_restore()).collect();
         for_each_at_once(&mut stored, self.parallelism, |job| job.restore(compiler));
         let mut missing: Vec<&mut Job<'_, T>> =
             jobs.iter_mut().filter(|job| job.is_missing()).collect();
@@ -344,15 +491,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
         }
         let reuses = self.target.persists();
         for_each_at_once(&mut missing, self.parallelism, |job| {
-            job.lower(compiler, logger);
-            // With no artifact to reuse it by, a kernel finalizes on the thread
-            // that lowered it, without waiting for the rest of the batch to
-            // lower: the batch lasts about as long as its slowest kernel, not
-            // its slowest lowering plus its slowest finalizing.
-            if job.is_lowered() && !(reuses && job.has_source()) {
-                job.finalize(compiler);
-            }
-            job.settle();
+            job.compile(compiler, logger, reuses)
         });
 
         let mut finalizing = HashSet::new();
@@ -415,12 +554,21 @@ impl<T: CompilationTarget> KernelLoader<T> {
     }
 }
 
+/// Threads may still compile what was gathered here, with the driver the server
+/// is about to let go of.
+impl<T: CompilationTarget> Drop for KernelLoader<T> {
+    fn drop(&mut self) {
+        self.close_gathered();
+    }
+}
+
 impl<T: CompilationTarget + core::fmt::Debug> core::fmt::Debug for KernelLoader<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // The loaded kernels are driver handles, which say nothing in a log.
         f.debug_struct("KernelLoader")
             .field("target", &self.target)
             .field("queued", &self.queue.len())
+            .field("gathered", &self.gathered.len())
             .field("failed", &self.failed.len())
             .field("parallelism", &self.parallelism)
             .finish_non_exhaustive()
@@ -594,10 +742,14 @@ impl<V: Clone + Eq + core::hash::Hash> KernelQueue<V> {
         });
     }
 
+    fn contains(&self, id: &ArtifactId<V>) -> bool {
+        self.ids.contains(id)
+    }
+
     /// Whether `id` is queued already, its purpose joined with `purpose`
     /// when it is.
     fn join(&mut self, id: &ArtifactId<V>, purpose: LaunchPurpose) -> bool {
-        if !self.ids.contains(id) {
+        if !self.contains(id) {
             return false;
         }
         if let Some(queued) = self.kernels.iter_mut().find(|queued| &queued.id == id) {
@@ -651,11 +803,41 @@ struct Job<'k, T: CompilationTarget> {
     kernel: &'k dyn CubeKernel,
     recording: CompilationRecording,
     step: Step<T>,
+    /// Which half of the compilation had it last.
+    handled: Handled,
     /// Where it stands in its collector's count.
     count: JobCount,
     /// What the launches asking for it were issued for: a failure is the
     /// work's to hear only when one of them was the work's.
     purpose: LaunchPurpose,
+}
+
+/// What was done of a [`Job`], for another thread to go on from.
+struct PausedJob<T: CompilationTarget> {
+    recording: CompilationRecording,
+    step: Step<T>,
+    handled: Handled,
+    count: JobCount,
+    purpose: LaunchPurpose,
+}
+
+impl<T: CompilationTarget> PausedJob<T> {
+    /// See [`Job::is_to_compile`].
+    fn is_to_compile(&self) -> bool {
+        self.step.is_to_compile(self.handled)
+    }
+}
+
+/// Which half of the compilation had a [`Job`] last: with its [`Step`], what
+/// says which has it next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// Neither: the store was not asked for it.
+    New,
+    /// The server, which asked the store.
+    ByServer,
+    /// The half any thread can run.
+    ByCompiler,
 }
 
 /// Where a [`Job`] stands in the count of the collector it was registered
@@ -728,21 +910,95 @@ impl<T: CompilationTarget> Step<T> {
             Self::Missing | Self::Lowered { .. } | Self::Waiting { .. } => None,
         }
     }
+
+    /// Whether the half any thread can run goes on with it, once `handled` had
+    /// it: to lower or to restore it after the server asked the store, or to
+    /// finalize it after the server found nothing to reuse.
+    fn is_to_compile(&self, handled: Handled) -> bool {
+        match self {
+            Self::Missing | Self::Lowered { .. } => true,
+            Self::Ready { .. } => handled == Handled::ByServer,
+            Self::Waiting { .. } | Self::Failed(_) => false,
+        }
+    }
 }
 
 impl<'k, T: CompilationTarget> Job<'k, T> {
-    fn new(request: Request<'k, VariantOf<T>>) -> Self {
-        Self {
+    /// The job of `request`, going on from what was `done` of it.
+    fn new(request: Request<'k, VariantOf<T>>, done: Option<PausedJob<T>>) -> Self {
+        let mut paused = done.unwrap_or_else(|| PausedJob {
             recording: CompilationRecording::new(&request.id.kernel),
-            id: request.id,
-            kernel: request.kernel,
             step: Step::Missing,
-            count: match request.registration {
-                Some(registration) => JobCount::Registered(registration),
-                None => JobCount::Uncounted,
-            },
+            handled: Handled::New,
+            count: JobCount::Uncounted,
             purpose: request.purpose,
+        });
+        paused.purpose = paused.purpose.joined(request.purpose);
+        if let Some(registration) = request.registration {
+            paused.count = JobCount::Registered(registration);
         }
+        Self::resumed(request.id, request.kernel, paused)
+    }
+
+    /// The job of `kernel` as `paused` left it.
+    fn resumed(
+        id: ArtifactId<VariantOf<T>>,
+        kernel: &'k dyn CubeKernel,
+        paused: PausedJob<T>,
+    ) -> Self {
+        Self {
+            id,
+            kernel,
+            recording: paused.recording,
+            step: paused.step,
+            handled: paused.handled,
+            count: paused.count,
+            purpose: paused.purpose,
+        }
+    }
+
+    /// What was done of it so far.
+    fn pause(self) -> PausedJob<T> {
+        PausedJob {
+            recording: self.recording,
+            step: self.step,
+            handled: self.handled,
+            count: self.count,
+            purpose: self.purpose,
+        }
+    }
+
+    /// Whether the half any thread can run goes on with it: see
+    /// [`Step::is_to_compile`].
+    fn is_to_compile(&self) -> bool {
+        self.step.is_to_compile(self.handled)
+    }
+
+    /// Whether it holds what the store did, not restored yet.
+    fn is_to_restore(&self) -> bool {
+        matches!(self.step, Step::Ready { .. }) && self.is_to_compile()
+    }
+
+    /// Does all the half any thread can run does before the server has it
+    /// again.
+    ///
+    /// With no artifact to reuse it by, a kernel finalizes on the thread that
+    /// lowered it, without waiting for the rest of its batch to lower: a batch
+    /// then lasts about as long as its slowest kernel, not its slowest lowering
+    /// plus its slowest finalizing. `reuses` is whether the server may hold one.
+    fn compile(&mut self, compiler: &T::Compiler, logger: &ServerLogger, reuses: bool) {
+        match self.step {
+            Step::Missing => {
+                self.lower(compiler, logger);
+                if self.is_lowered() && !(reuses && self.has_source()) {
+                    self.finalize(compiler);
+                }
+            }
+            Step::Lowered { .. } => self.finalize(compiler),
+            Step::Ready { .. } => self.restore(compiler),
+            Step::Waiting { .. } | Step::Failed(_) => {}
+        }
+        self.settle();
     }
 
     /// Settle it where it was registered, once the batch has it — compiled,
@@ -777,8 +1033,13 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         )
     }
 
-    /// Takes what the store holds for the kernel, if it holds anything.
+    /// Takes what the store holds for the kernel, if it holds anything and was
+    /// not asked yet.
     fn look_up(&mut self, target: &mut T) {
+        if self.handled != Handled::New {
+            return;
+        }
+        self.handled = Handled::ByServer;
         if let Some(artifact) = target.stored(&self.id) {
             self.step = Step::Ready {
                 artifact,
@@ -793,6 +1054,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         let Step::Ready { artifact, .. } = &mut self.step else {
             return;
         };
+        self.handled = Handled::ByCompiler;
         let started = Instant::now();
         compiler.restore(&self.id, artifact);
         self.recording.worked(started.elapsed());
@@ -800,6 +1062,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
 
     /// Lowers a kernel the store did not hold.
     fn lower(&mut self, compiler: &T::Compiler, logger: &ServerLogger) {
+        self.handled = Handled::ByCompiler;
         let started = Instant::now();
         let (kernel, id, recording) = (self.kernel, &self.id, &mut self.recording);
         self.step = match contained(|| compiler.lower(kernel, id, recording, logger)) {
@@ -859,6 +1122,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
             unreachable!("only lowered jobs are finalized");
         };
 
+        self.handled = Handled::ByCompiler;
         let started = Instant::now();
         let id = &self.id;
         self.step = match contained(|| compiler.finalize(id, lowered)) {
@@ -1089,6 +1353,242 @@ mod tests {
         }
     }
 
+    /// Gathers the kernels `numbers` on `stream` and takes their batch.
+    fn gathered(
+        loader: &mut KernelLoader<Fake>,
+        stream: u64,
+        numbers: core::ops::Range<u32>,
+    ) -> Vec<GatheredKernel> {
+        let stream = StreamId { value: stream };
+        let logger = Arc::new(ServerLogger::default());
+        for number in numbers {
+            loader.gather(Box::new(Numbered(number)), (), stream, &logger);
+        }
+        loader.take_gathered(stream)
+    }
+
+    /// Takes `kernel` as far as the thread holding it does, up to its load.
+    fn advance_to_done(loader: &mut KernelLoader<Fake>, kernel: &GatheredKernel) {
+        loop {
+            match loader.advance_gathered(kernel) {
+                GatheredStep::Compile => kernel.compile(),
+                GatheredStep::Wait => kernel.wait(),
+                GatheredStep::Done => return,
+            }
+        }
+    }
+
+    /// A gathered kernel compiles on the thread that holds it, and a launch
+    /// then compiles nothing.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_gathered_kernel_compiles_where_it_is_held() {
+        let mut loader = loader(4);
+        let kernels = gathered(&mut loader, 1, 0..2);
+        assert_eq!(kernels.len(), 2);
+        assert_eq!(loader.target.compiler.lowered(), 0, "gathering compiles");
+
+        for kernel in &kernels {
+            assert_eq!(loader.advance_gathered(kernel), GatheredStep::Compile);
+            let holder = std::thread::scope(|scope| {
+                let held = scope.spawn(|| {
+                    kernel.compile();
+                    alloc::format!("{:?}", std::thread::current().id())
+                });
+                held.join().expect("the compile should not panic")
+            });
+            assert_eq!(loader.advance_gathered(kernel), GatheredStep::Done);
+            let threads = loader.target.compiler.threads.lock().unwrap();
+            assert!(threads.contains(&holder));
+        }
+
+        let logger = ServerLogger::default();
+        assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+        assert_eq!(loader.target.compiler.lowered(), 2);
+    }
+
+    /// What the store holds is restored where the kernel is held too, and
+    /// nothing is lowered.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_gathered_kernel_the_store_holds_is_restored() {
+        let mut loader = loader(4);
+        loader.target.holding = true;
+        let kernels = gathered(&mut loader, 1, 0..1);
+
+        advance_to_done(&mut loader, &kernels[0]);
+
+        assert_eq!(loader.get(&id(0)), Some(&0));
+        assert_eq!(loader.target.compiler.lowered(), 0);
+        assert_eq!(loader.target.compiler.restored_on.lock().unwrap().len(), 1);
+    }
+
+    /// A source is reused between gathered kernels as it is in a queue.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_gathered_kernel_reuses_what_its_source_finalized_to() {
+        let mut loader = loader(4);
+        loader.target.compiler_mut().shared_source = true;
+        let kernels = gathered(&mut loader, 1, 0..2);
+
+        for kernel in &kernels {
+            advance_to_done(&mut loader, kernel);
+        }
+
+        let finalized = loader.target.compiler.finalized.load(Ordering::Relaxed);
+        assert_eq!(finalized, 1);
+    }
+
+    /// A launch does not wait for a batch to reach its kernel: it compiles it
+    /// from where the batch left it, and the batch skips it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_launch_takes_a_gathered_kernel_nobody_compiles() {
+        let mut loader = loader(4);
+        let logger = ServerLogger::default();
+        let kernels = gathered(&mut loader, 1, 0..3);
+        assert_eq!(loader.advance_gathered(&kernels[0]), GatheredStep::Compile);
+
+        for number in 0..2 {
+            let loaded = loader.load(&Numbered(number), &id(number), &logger);
+            assert_eq!(loaded.unwrap(), number);
+        }
+        kernels[0].compile();
+        assert_eq!(loader.target.compiler.lowered(), 2, "both by a launch");
+
+        for kernel in &kernels {
+            advance_to_done(&mut loader, kernel);
+        }
+        assert_eq!(loader.target.compiler.lowered(), 3);
+    }
+
+    /// A launch of a kernel a thread is compiling waits for that kernel, and
+    /// compiles neither it nor the rest of the batch.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_launch_waits_for_the_kernel_being_compiled_alone() {
+        let mut loader = loader(4);
+        loader.target.compiler_mut().lowering = SLOW_LOWERING;
+        let compiler = loader.target.compiler.clone();
+        let logger = ServerLogger::default();
+        let kernels = gathered(&mut loader, 1, 0..3);
+        assert_eq!(loader.advance_gathered(&kernels[0]), GatheredStep::Compile);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| kernels[0].compile());
+            while compiler.lowered() == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(loader.advance_gathered(&kernels[0]), GatheredStep::Wait);
+            assert_eq!(loader.load(&Numbered(0), &id(0), &logger).unwrap(), 0);
+        });
+
+        assert_eq!(compiler.lowered(), 1);
+        assert_eq!(loader.advance_gathered(&kernels[0]), GatheredStep::Done);
+    }
+
+    /// Batches of two streams share the kernels both gathered, and a kernel
+    /// gathered twice by one is in it once.
+    #[test]
+    #[serial_test::serial(records)]
+    fn batches_share_the_kernels_both_gathered() {
+        let mut loader = loader(4);
+        let logger = Arc::new(ServerLogger::default());
+        loader.gather(Box::new(Numbered(0)), (), StreamId { value: 1 }, &logger);
+        let first = gathered(&mut loader, 1, 0..2);
+        let second = gathered(&mut loader, 2, 0..3);
+        assert_eq!((first.len(), second.len()), (2, 3));
+
+        for kernel in first.iter().chain(&second) {
+            advance_to_done(&mut loader, kernel);
+        }
+
+        assert_eq!(loader.target.compiler.lowered(), 3);
+        assert!(gathered(&mut loader, 1, 0..3).is_empty(), "all are loaded");
+    }
+
+    /// A batch dropped leaves its kernels to be compiled as any other.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_dropped_batch_leaves_nothing_behind() {
+        let mut loader = loader(4);
+        let logger = ServerLogger::default();
+        core::mem::drop(gathered(&mut loader, 1, 0..2));
+
+        assert_eq!(loader.load(&Numbered(0), &id(0), &logger).unwrap(), 0);
+        assert_eq!(loader.target.compiler.lowered(), 1);
+        assert_eq!(gathered(&mut loader, 1, 0..2).len(), 1);
+    }
+
+    /// A gathered kernel that fails, or panics, says why when it is launched.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_gathered_failure_is_reported_by_the_launch() {
+        let mut loader = loader(4);
+        loader.target.compiler_mut().failing = Some(0);
+        loader.target.compiler_mut().panicking = Some(1);
+        let logger = ServerLogger::default();
+        let kernels = gathered(&mut loader, 1, 0..2);
+        for kernel in &kernels {
+            advance_to_done(&mut loader, kernel);
+        }
+
+        for number in 0..2 {
+            let loaded = loader.load(&Numbered(number), &id(number), &logger);
+            assert!(loaded.is_err(), "kernel {number}");
+        }
+        assert_eq!(loader.target.compiler.lowered(), 2, "reported, not tried");
+    }
+
+    /// A gathered kernel settles once where it was registered, whoever
+    /// compiles it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_gathered_kernel_settles_once() {
+        use cubecl_runtime::execution::{ProcessMode, ProcessModeOverride, StatisticsCollector};
+
+        let collector = StatisticsCollector::new();
+        let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
+        let mut loader = loader(4);
+        let logger = ServerLogger::default();
+        let kernels = gathered(&mut loader, 1, 0..3);
+        loader.enqueue(Box::new(Numbered(1)), ());
+        loader.load(&Numbered(0), &id(0), &logger).unwrap();
+        for kernel in &kernels {
+            advance_to_done(&mut loader, kernel);
+        }
+
+        assert_eq!(counted(&collector), (3, 3, 0, 0, 0));
+        core::mem::drop(tune);
+    }
+
+    /// A loader that closes waits for the thread compiling, and leaves the
+    /// rest of its batches nothing to compile.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_closed_loader_leaves_no_thread_compiling() {
+        let mut loader = loader(4);
+        loader.target.compiler_mut().lowering = SLOW_LOWERING;
+        let compiler = loader.target.compiler.clone();
+        let kernels = gathered(&mut loader, 1, 0..2);
+        for kernel in &kernels {
+            assert_eq!(loader.advance_gathered(kernel), GatheredStep::Compile);
+        }
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| kernels[0].compile());
+            while compiler.lowered() == 0 {
+                std::thread::yield_now();
+            }
+            core::mem::drop(loader);
+            let finalized = compiler.finalized.load(Ordering::Relaxed);
+            assert_eq!(finalized, 1, "it was waited for");
+        });
+
+        kernels[1].compile();
+        assert_eq!(compiler.lowered(), 1);
+    }
+
     /// A collector registers each kernel as it is queued under one of its
     /// overrides, or as a launch asks for it unqueued, and every one of them
     /// settles once the batch has it — under a later override too. A kernel
@@ -1161,7 +1661,7 @@ mod tests {
         let collector = StatisticsCollector::new();
         let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
         let mut loader = loader(4);
-        loader.target.compiler.failing = Some(1);
+        loader.target.compiler_mut().failing = Some(1);
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1174,7 +1674,7 @@ mod tests {
         assert!(loader.load(&Numbered(1), &id(1), &logger).is_err());
         assert_eq!(counted(&collector), (5, 3, 0, 2, 0), "tried again");
 
-        loader.target.compiler.failing = None;
+        loader.target.compiler_mut().failing = None;
         loader.load(&Numbered(1), &id(1), &logger).unwrap();
         assert_eq!(counted(&collector), (6, 4, 0, 2, 0));
         core::mem::drop(tune);
@@ -1193,8 +1693,8 @@ mod tests {
             let collector = StatisticsCollector::new();
             let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
             let mut loader = loader(4);
-            loader.target.compiler.shared_source = true;
-            loader.target.compiler.refusing = refusing;
+            loader.target.compiler_mut().shared_source = true;
+            loader.target.compiler_mut().refusing = refusing;
             for number in 0..3 {
                 loader.enqueue(Box::new(Numbered(number)), ());
             }
@@ -1244,7 +1744,7 @@ mod tests {
         let collector = StatisticsCollector::new();
         let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
         let mut loader = loader(4);
-        loader.target.compiler.panicking = Some(2);
+        loader.target.compiler_mut().panicking = Some(2);
         let logger = ServerLogger::default();
         for number in 0..4 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1317,7 +1817,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_failure_is_reported_by_its_own_launch() {
         let mut loader = loader(8);
-        loader.target.compiler.failing = Some(1);
+        loader.target.compiler_mut().failing = Some(1);
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1378,7 +1878,7 @@ mod tests {
     fn a_refused_kernel_is_not_stored() {
         let mut loader = loader(1);
         loader.spill_refusal.everywhere = true;
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
         let logger = ServerLogger::default();
 
         let refused = loader.load(&Numbered(SPILLING), &id(SPILLING), &logger);
@@ -1394,7 +1894,7 @@ mod tests {
     fn a_spilling_kernel_from_the_store_is_refused() {
         let mut loader = loader(1);
         loader.spill_refusal.everywhere = true;
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
         loader.target.by_source.insert("shared".into(), SPILLING);
         let logger = ServerLogger::default();
 
@@ -1494,7 +1994,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_kernel_refused_to_a_race_warmup_is_stored() {
         let mut loader = refusing_races(true);
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
 
         load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING).unwrap_err();
 
@@ -1552,7 +2052,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_stale_failure_compiles_again() {
         let mut loader = loader(8);
-        loader.target.compiler.failing = Some(1);
+        loader.target.compiler_mut().failing = Some(1);
         let logger = ServerLogger::default();
         loader.enqueue(Box::new(Numbered(1)), ());
         loader.load(&Numbered(0), &id(0), &logger).unwrap();
@@ -1560,7 +2060,7 @@ mod tests {
         loader.load(&Numbered(0), &id(0), &logger).unwrap();
         assert_eq!(loader.target.compiler.lowered(), 3);
 
-        loader.target.compiler.failing = None;
+        loader.target.compiler_mut().failing = None;
         assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
         assert_eq!(loader.target.compiler.lowered(), 4, "compiled again");
     }
@@ -1570,13 +2070,13 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_failure_queued_again_is_retried() {
         let mut loader = loader(8);
-        loader.target.compiler.failing = Some(1);
+        loader.target.compiler_mut().failing = Some(1);
         let logger = ServerLogger::default();
         loader.enqueue(Box::new(Numbered(1)), ());
         loader.load(&Numbered(0), &id(0), &logger).unwrap();
         assert_eq!(loader.get(&id(1)), None);
 
-        loader.target.compiler.failing = None;
+        loader.target.compiler_mut().failing = None;
         loader.enqueue(Box::new(Numbered(1)), ());
         loader.compile_queued(&logger);
         assert_eq!(loader.get(&id(1)), Some(&1));
@@ -1588,7 +2088,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_panic_fails_only_its_own_kernel() {
         let mut loader = loader(4);
-        loader.target.compiler.panicking = Some(2);
+        loader.target.compiler_mut().panicking = Some(2);
         let logger = ServerLogger::default();
         for number in 0..4 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1629,10 +2129,10 @@ mod tests {
         // The batch's wall also holds the store and the records it writes,
         // which a loaded runner stretches by hundreds of milliseconds: the
         // lowerings are long enough that three of them outlast that.
-        loader.target.compiler.lowering = core::time::Duration::from_millis(250);
+        loader.target.compiler_mut().lowering = core::time::Duration::from_millis(250);
         // A source the store takes: a session that changes nothing keeps
         // nothing it observed.
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1665,8 +2165,8 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_failed_source_is_finalized_once() {
         let mut loader = loader(8);
-        loader.target.compiler.shared_source = true;
-        loader.target.compiler.refusing = true;
+        loader.target.compiler_mut().shared_source = true;
+        loader.target.compiler_mut().refusing = true;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1684,7 +2184,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_kernel_without_a_source_finalizes_where_it_lowered() {
         let mut loader = loader(4);
-        loader.target.compiler.lowering = SLOW_LOWERING;
+        loader.target.compiler_mut().lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1703,7 +2203,7 @@ mod tests {
     fn stored_kernels_restore_together() {
         let mut loader = loader(4);
         loader.target.holding = true;
-        loader.target.compiler.lowering = SLOW_LOWERING;
+        loader.target.compiler_mut().lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1736,7 +2236,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn one_source_finalizes_once() {
         let mut loader = loader(8);
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
         let logger = ServerLogger::default();
         for number in 0..4 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1754,7 +2254,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_stored_source_serves_the_whole_batch() {
         let mut loader = loader(8);
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
         loader.target.by_source.insert("shared".into(), 99);
         let logger = ServerLogger::default();
         for number in 0..2 {
@@ -1777,7 +2277,7 @@ mod tests {
             ..Fake::default()
         });
         loader.parallelism = 8;
-        loader.target.compiler.shared_source = true;
+        loader.target.compiler_mut().shared_source = true;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1791,7 +2291,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_queue_compiles_on_several_threads() {
         let mut loader = loader(4);
-        loader.target.compiler.lowering = SLOW_LOWERING;
+        loader.target.compiler_mut().lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..8 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1853,7 +2353,7 @@ mod tests {
         let collector = StatisticsCollector::new();
         let compile = ProcessModeOverride::new(ProcessMode::CompileOnly, &collector);
         let mut loader = loader(2);
-        loader.target.compiler.panicking = Some(1);
+        loader.target.compiler_mut().panicking = Some(1);
         let logger = ServerLogger::default();
         IssuedLaunch::new(LaunchPurpose::Race).run(|| loader.enqueue(Box::new(Numbered(1)), ()));
         loader.compile_queued(&logger);
@@ -1886,7 +2386,7 @@ mod tests {
         let collector = StatisticsCollector::new();
         let compile = ProcessModeOverride::new(ProcessMode::CompileOnly, &collector);
         let mut loader = loader(2);
-        loader.target.compiler.failing = Some(1);
+        loader.target.compiler_mut().failing = Some(1);
         let logger = ServerLogger::default();
         IssuedLaunch::new(LaunchPurpose::Race).run(|| loader.enqueue(Box::new(Numbered(1)), ()));
         IssuedLaunch::new(LaunchPurpose::Work).run(|| loader.enqueue(Box::new(Numbered(1)), ()));
@@ -1905,7 +2405,7 @@ mod tests {
         let collector = StatisticsCollector::new();
         let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
         let mut loader = loader(1);
-        loader.target.compiler.failing = Some(0);
+        loader.target.compiler_mut().failing = Some(0);
         let logger = ServerLogger::default();
         let raced = IssuedLaunch::new(LaunchPurpose::Race)
             .run(|| loader.load(&Numbered(0), &id(0), &logger));
@@ -1929,7 +2429,7 @@ mod tests {
         let collector = StatisticsCollector::new();
         let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
         let mut loader = loader(2);
-        loader.target.compiler.failing = Some(1);
+        loader.target.compiler_mut().failing = Some(1);
         let logger = ServerLogger::default();
         IssuedLaunch::new(LaunchPurpose::Race).run(|| loader.enqueue(Box::new(Numbered(1)), ()));
         loader.compile_queued(&logger);
@@ -2023,7 +2523,7 @@ mod tests {
     /// source only.
     #[derive(Debug, Default)]
     struct Fake {
-        compiler: FakeCompiler,
+        compiler: Arc<FakeCompiler>,
         by_source: alloc::collections::BTreeMap<String, u32>,
         /// Whether it keeps nothing between runs, by source or otherwise.
         storeless: bool,
@@ -2031,6 +2531,13 @@ mod tests {
         holding: bool,
         /// The number of the kernel the device refuses to load.
         rejecting: Option<u32>,
+    }
+
+    impl Fake {
+        /// Its compiler, to say what it does before any thread shares it.
+        fn compiler_mut(&mut self) -> &mut FakeCompiler {
+            Arc::get_mut(&mut self.compiler).expect("no kernel should be gathered yet")
+        }
     }
 
     /// The number of the kernel whose compiler reports [`SPILL`].
@@ -2163,7 +2670,7 @@ mod tests {
         type Compiler = FakeCompiler;
         type Loaded = u32;
 
-        fn compiler(&self) -> &FakeCompiler {
+        fn compiler(&self) -> &Arc<FakeCompiler> {
             &self.compiler
         }
 

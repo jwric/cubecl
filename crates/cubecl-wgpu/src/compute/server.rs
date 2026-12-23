@@ -21,8 +21,8 @@ use cubecl_core::{
     MemoryConfiguration, WgpuCompilationOptions,
     prelude::*,
     server::{
-        CopyDescriptor, Handle, IoError, KernelArguments, ProfileError, ProfilingToken,
-        ServerCommunication, ServerError, ServerUtilities,
+        CopyDescriptor, GatheredKernel, GatheredStep, Handle, IoError, KernelArguments,
+        ProfileError, ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
     },
     zspace::{Strides, strides},
 };
@@ -131,6 +131,12 @@ impl<C: WgpuCompiler> ScopedWriter for WgpuServer<C> {
 }
 
 impl<C: WgpuCompiler> WgpuServer<C> {
+    /// Stops the threads compiling the kernels gathered here: none is in the driver once it
+    /// returns.
+    pub fn close_gathered(&mut self) {
+        self.pipelines.close_gathered();
+    }
+
     /// Create a new server.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -497,9 +503,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // failure in it leaves nothing stale, and tainting its buffers would
         // fail unrelated reads of memory the run deliberately left alone.
         let layout = MetadataLayout::from(&args.info);
-        if launch_mode == LaunchMode::Queue {
-            self.pipelines.enqueue(kernel, layout);
-            return;
+        match launch_mode {
+            LaunchMode::Queue => return self.pipelines.enqueue(kernel, layout),
+            LaunchMode::Gather => {
+                let logger = self.scheduler.logger();
+                return self.pipelines.gather(kernel, layout, stream_id, logger);
+            }
+            LaunchMode::Execute | LaunchMode::Compile | LaunchMode::Resolve => {}
         }
         let id = ArtifactId {
             kernel: kernel.id(),
@@ -629,6 +639,14 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
 
     fn compile_queued(&mut self) {
         self.pipelines.compile_queued(self.scheduler.logger());
+    }
+
+    fn take_gathered(&mut self, stream_id: StreamId) -> Vec<GatheredKernel> {
+        self.pipelines.take_gathered(stream_id)
+    }
+
+    fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        self.pipelines.advance_gathered(kernel)
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

@@ -290,6 +290,10 @@ impl DeviceService for CpuServer {
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities() as ServerUtilitiesHandle
     }
+
+    fn leaking(&mut self) {
+        self.close_gathered();
+    }
 }
 
 impl Runtime for CpuRuntime {

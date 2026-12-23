@@ -64,6 +64,10 @@ impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
     fn drops_at_exit() -> bool {
         true
     }
+
+    fn leaking(&mut self) {
+        self.close_gathered();
+    }
 }
 
 impl<C: WgpuCompiler> Runtime for WgpuRuntime<C> {

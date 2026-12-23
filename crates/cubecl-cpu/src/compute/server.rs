@@ -22,8 +22,9 @@ use cubecl_core::{
     CubeCount, MemoryConfiguration,
     ir::MemoryDeviceProperties,
     server::{
-        BufferBinding, CopyDescriptor, IoError, KernelArguments, KernelResource, LaunchError,
-        ProfileError, ProfilingToken, Server, ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CopyDescriptor, GatheredKernel, GatheredStep, IoError, KernelArguments,
+        KernelResource, LaunchError, ProfileError, ProfilingToken, Server, ServerCommunication,
+        ServerError, ServerUtilities,
     },
     zspace::{Shape, Strides, strides},
 };
@@ -44,7 +45,6 @@ use cubecl_server::{
     stream::{ExecuteScope, Placement, ScopedWriter, StreamCapture, TouchedPage},
     stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Instant;
@@ -87,10 +87,6 @@ pub struct CpuServer {
     kernels: KernelLoader<CpuKernelCompiler>,
     /// The launches waiting for their kernels.
     deferrer: LaunchDeferrer,
-    /// The artifacts whose load succeeded here. Membership Usage: asked whether a launch's
-    /// kernel is loaded, which the loader does not answer. Only decides whether a launch waits
-    /// and whether a batch pauses execution, never what a launch does.
-    loaded: HashSet<ArtifactId<BufferAlignment>>,
     /// Scratch Usage: the launches one resolution runs, kept for its capacity.
     resolving: Vec<PendingLaunch>,
     /// Scratch Usage: the waiters one resolution answers, kept for its capacity.
@@ -186,7 +182,6 @@ impl CpuServer {
                 store,
             )),
             deferrer: LaunchDeferrer::new(),
-            loaded: HashSet::new(),
             resolving: Vec::new(),
             answering: Vec::new(),
             device_id,
@@ -198,6 +193,12 @@ impl CpuServer {
             outputs_pool: Vec::new(),
             reserved_pool: Vec::new(),
         }
+    }
+
+    /// Stops the threads compiling the kernels gathered here: none is in the driver once it
+    /// returns.
+    pub fn close_gathered(&mut self) {
+        self.kernels.close_gathered();
     }
 }
 
@@ -282,8 +283,8 @@ impl CpuServer {
     }
 
     /// Whether a launch of `id` runs as it arrives: its kernel is loaded and no launch waits.
-    fn runs_now(&self, id: &ArtifactId<BufferAlignment>) -> bool {
-        self.deferrer.backlog() == Backlog::Empty && self.loaded.contains(id)
+    fn runs_now(&mut self, id: &ArtifactId<BufferAlignment>) -> bool {
+        self.deferrer.backlog() == Backlog::Empty && self.kernels.is_loaded(id)
     }
 
     /// Queues the kernel in the loader and keeps the launch waiting behind every other.
@@ -373,7 +374,7 @@ impl CpuServer {
     /// loaded before, so the compile threads have the cores. Tasks still queued in the scheduler
     /// stay queued.
     fn pause_when_compiling(&mut self) {
-        if self.deferrer.ids().any(|id| !self.loaded.contains(id)) {
+        if self.deferrer.ids().any(|id| !self.kernels.is_loaded(id)) {
             self.pause_execution()
         }
     }
@@ -407,11 +408,7 @@ impl CpuServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<BufferAlignment>,
     ) -> Result<CpuCompiledKernel, LaunchError> {
-        self.kernels
-            .load(kernel, id, self.scheduler.logger())
-            .inspect(|_| {
-                self.loaded.insert(id.clone());
-            })
+        self.kernels.load(kernel, id, self.scheduler.logger())
     }
 
     /// A kernel that fails to compile has no compiled IO, so the caller's declared IO decides:
@@ -1218,6 +1215,10 @@ impl Server for CpuServer {
         };
         match launch_mode {
             LaunchMode::Queue => self.kernels.enqueue(kernel, alignment),
+            LaunchMode::Gather => {
+                let logger = self.scheduler.logger();
+                self.kernels.gather(kernel, alignment, stream_id, logger)
+            }
             LaunchMode::Execute => self.launch_executed(kernel, id, count, bindings, stream_id),
             LaunchMode::Compile | LaunchMode::Resolve => {
                 self.compile_discarded(kernel.as_ref(), &id, stream_id)
@@ -1236,6 +1237,14 @@ impl Server for CpuServer {
 
     fn compile_queued(&mut self) {
         self.kernels.compile_queued(self.scheduler.logger());
+    }
+
+    fn take_gathered(&mut self, stream_id: StreamId) -> Vec<GatheredKernel> {
+        self.kernels.take_gathered(stream_id)
+    }
+
+    fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        self.kernels.advance_gathered(kernel)
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

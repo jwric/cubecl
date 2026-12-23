@@ -14,14 +14,17 @@ use crate::compute::events::{EventProfiler, Hip};
 use crate::compute::modules::{HipCompiledKernel, HipModules};
 use crate::compute::status::checked;
 use crate::compute::stream::Stream;
+use cubecl_core::server::{GatheredKernel, GatheredStep};
 use cubecl_core::{ir::DeviceProperties, prelude::*};
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::stream::StreamId;
 use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::CONNECT_ELEMENT_SIZE;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::device_events::EventApi;
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct HipContext {
@@ -88,6 +91,32 @@ impl HipContext {
     /// loaded for a launch.
     pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
         self.kernels.enqueue(kernel, ());
+    }
+
+    /// Gathers `kernel` for the batch `stream` gathers, to be compiled by the
+    /// threads that hold it.
+    pub fn gather_kernel(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        stream: StreamId,
+        logger: &Arc<ServerLogger>,
+    ) {
+        self.kernels.gather(kernel, (), stream, logger);
+    }
+
+    /// Takes the batch `stream` gathered.
+    pub fn take_gathered(&mut self, stream: StreamId) -> Vec<GatheredKernel> {
+        self.kernels.take_gathered(stream)
+    }
+
+    /// Takes a gathered `kernel` as far as the server alone can.
+    pub fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        self.kernels.advance_gathered(kernel)
+    }
+
+    /// Stops the threads compiling what was gathered here.
+    pub fn close_gathered(&mut self) {
+        self.kernels.close_gathered();
     }
 
     /// Executes a task on the given stream.

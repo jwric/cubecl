@@ -19,7 +19,7 @@ use std::sync::Arc;
 /// kernel and from [`CudaArtifactCompiler`] when it does not.
 #[derive(Debug)]
 pub(crate) struct CudaModules {
-    compiler: CudaArtifactCompiler,
+    compiler: Arc<CudaArtifactCompiler>,
     /// PTX kept by kernel and by C++ source, so a kernel expanding to text
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
     /// there is no source to keep it by.
@@ -57,7 +57,7 @@ impl CudaModules {
                 },
                 fingerprint,
             ),
-            compiler,
+            compiler: Arc::new(compiler),
         }
     }
 }
@@ -66,7 +66,7 @@ impl CompilationTarget for CudaModules {
     type Compiler = CudaArtifactCompiler;
     type Loaded = CudaCompiledKernel;
 
-    fn compiler(&self) -> &CudaArtifactCompiler {
+    fn compiler(&self) -> &Arc<CudaArtifactCompiler> {
         &self.compiler
     }
 

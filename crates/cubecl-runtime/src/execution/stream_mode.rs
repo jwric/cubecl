@@ -13,6 +13,10 @@ pub enum StreamMode {
     /// tune gathers them, queued for a batch otherwise — and the launches are
     /// discarded.
     Discard,
+    /// Their kernels are gathered for a batch the caller compiles
+    /// ([`Client::gather`]), whatever the process mode, and the launches are
+    /// discarded.
+    Gather,
 }
 
 /// One stream of one device's service: what a [`StreamModeOverride`] sets

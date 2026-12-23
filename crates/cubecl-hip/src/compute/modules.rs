@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// the kernel and from [`HipArtifactCompiler`] when it does not.
 #[derive(Debug)]
 pub(crate) struct HipModules {
-    compiler: HipArtifactCompiler,
+    compiler: Arc<HipArtifactCompiler>,
     /// Code objects kept by kernel and by C++ source, so a kernel expanding
     /// to text already compiled skips HIP RTC. The LLVM backend emits a code
     /// object directly, so there is no source to keep it by.
@@ -58,7 +58,7 @@ impl HipModules {
         let fingerprint = cache_namespace(&fingerprint, backend);
 
         Self {
-            compiler,
+            compiler: Arc::new(compiler),
             store: ArtifactStore::with_sources(
                 StoreNames {
                     kernels: ArtifactRoot::Hip,
@@ -74,7 +74,7 @@ impl CompilationTarget for HipModules {
     type Compiler = HipArtifactCompiler;
     type Loaded = HipCompiledKernel;
 
-    fn compiler(&self) -> &HipArtifactCompiler {
+    fn compiler(&self) -> &Arc<HipArtifactCompiler> {
         &self.compiler
     }
 

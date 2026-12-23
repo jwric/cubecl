@@ -10,6 +10,7 @@ mod exchange;
 mod graph;
 mod group;
 mod group_queuer;
+mod kernel_batch;
 mod launcher;
 #[cfg(not(target_family = "wasm"))]
 mod lazy;
@@ -25,6 +26,7 @@ pub use base::Client;
 pub use exchange::Exchange;
 pub use graph::Graph;
 pub use group::{ClientGroup, ClientGroupError, MemberBuffers};
+pub use kernel_batch::KernelBatch;
 pub use part::MemberPart;
 pub use profiler::ProfileWindow;
 pub(crate) use profiler::{Profiler, WindowStart};

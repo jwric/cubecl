@@ -26,6 +26,14 @@ pub enum LaunchMode {
     /// and, when the work queued it, to the collector of the override it
     /// was queued under ([`StatisticsCollector::work_failures`](super::StatisticsCollector::work_failures)).
     Queue,
+    /// Gather the kernel for the batch the launch's stream gathers, and discard
+    /// the launch: a launch inside [`Client::gather`](crate::client::Client::gather).
+    ///
+    /// A server honoring this compiles nothing: the batch does, on the threads
+    /// of whoever holds it. A launch of a kernel gathered and not compiled yet
+    /// compiles it as if it had not been, and one of a kernel a thread is
+    /// compiling waits for that kernel alone.
+    Gather,
     /// Compile if needed, do everything the launch does on the host — resolve
     /// its buffers, build its metadata — and discard it before the dispatch:
     /// a launch of a graph capture's planning run. The recorded run then finds
@@ -38,7 +46,10 @@ pub enum LaunchMode {
 impl LaunchMode {
     /// Whether the launch is discarded rather than run.
     pub fn discards_launch(self) -> bool {
-        matches!(self, Self::Compile | Self::Queue | Self::Resolve)
+        matches!(
+            self,
+            Self::Compile | Self::Queue | Self::Gather | Self::Resolve
+        )
     }
 }
 
@@ -49,6 +60,7 @@ impl LaunchMode {
         match STREAM_MODES.mode(stream, process.stream_mode()) {
             StreamMode::Execute => Self::Execute,
             StreamMode::Discard => Self::discarded(process),
+            StreamMode::Gather => Self::Gather,
         }
     }
 
@@ -68,6 +80,7 @@ impl LaunchMode {
         let stream_mode = STREAM_MODES.mode(stream, StreamMode::Discard);
         match (stream_mode, process, CandidateGathering::is_open()) {
             (StreamMode::Execute, _, _) => Self::Execute,
+            (StreamMode::Gather, _, _) => Self::Gather,
             (StreamMode::Discard, ProcessMode::Execute, false) => Self::Resolve,
             (StreamMode::Discard, _, _) => Self::discarded(process),
         }

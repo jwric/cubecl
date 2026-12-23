@@ -266,6 +266,10 @@ impl DeviceService for HipServer {
     fn utilities(&self) -> ServerUtilitiesHandle {
         cubecl_core::server::Server::utilities(self) as ServerUtilitiesHandle
     }
+
+    fn leaking(&mut self) {
+        self.close_gathered();
+    }
 }
 
 impl Runtime for HipRuntime {

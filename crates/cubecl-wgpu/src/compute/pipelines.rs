@@ -1,7 +1,6 @@
 //! The half of wgpu's compilation that needs the server: the stores of SPIR-V
 //! and WGSL, and the pipelines it hands out.
 
-#[cfg(feature = "spirv")]
 use alloc::sync::Arc;
 
 use crate::backend::wgsl;
@@ -47,7 +46,7 @@ impl From<&MetadataBindingInfo> for MetadataLayout {
 /// does not.
 #[derive(Debug)]
 pub(crate) struct WgpuPipelines<C> {
-    compiler: WgpuArtifactCompiler<C>,
+    compiler: Arc<WgpuArtifactCompiler<C>>,
     /// WGSL kept between runs, which saves the compilation to WGSL; the
     /// device still builds the pipeline from it.
     wgsl_store: ArtifactStore<WgslCacheEntry>,
@@ -72,7 +71,7 @@ impl<C> WgpuPipelines<C> {
         #[cfg(feature = "spirv")] properties_hash: u64,
     ) -> Self {
         Self {
-            compiler,
+            compiler: Arc::new(compiler),
             wgsl_store,
             #[cfg(feature = "spirv")]
             spirv_store,
@@ -144,7 +143,7 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
     type Compiler = WgpuArtifactCompiler<C>;
     type Loaded = WgpuCompiledKernel;
 
-    fn compiler(&self) -> &WgpuArtifactCompiler<C> {
+    fn compiler(&self) -> &Arc<WgpuArtifactCompiler<C>> {
         &self.compiler
     }
 

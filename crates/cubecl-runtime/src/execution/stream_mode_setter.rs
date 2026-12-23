@@ -22,7 +22,7 @@ pub struct StreamModeSetter {
     /// for a stream's, and one is removed by its id as it drops.
     entries: Mutex<Vec<StreamModeEntry>>,
     /// How many live overrides set each mode, by [`slot`].
-    live_counts: [AtomicUsize; 2],
+    live_counts: [AtomicUsize; 3],
     /// The id the next override takes.
     next_id: AtomicUsize,
 }
@@ -30,7 +30,7 @@ pub struct StreamModeSetter {
 /// The process's stream modes.
 pub static STREAM_MODES: StreamModeSetter = StreamModeSetter {
     entries: Mutex::new(Vec::new()),
-    live_counts: [AtomicUsize::new(0), AtomicUsize::new(0)],
+    live_counts: [const { AtomicUsize::new(0) }; 3],
     next_id: AtomicUsize::new(0),
 };
 
@@ -49,9 +49,12 @@ impl StreamModeSetter {
     /// `default` when none does.
     pub fn mode(&self, stream: ServiceStream, default: StreamMode) -> StreamMode {
         // An override setting the default changes nothing, unless it is
-        // newer than one setting the other mode on the same stream, and then
+        // newer than one setting another mode on the same stream, and then
         // there is one of those to look for.
-        if self.live_counts[slot(opposite(default))].load(Ordering::Acquire) == 0 {
+        let sets_another = others(default)
+            .into_iter()
+            .any(|mode| self.live_counts[slot(mode)].load(Ordering::Acquire) != 0);
+        if !sets_another {
             return default;
         }
         self.entries
@@ -75,14 +78,16 @@ fn slot(mode: StreamMode) -> usize {
     match mode {
         StreamMode::Execute => 0,
         StreamMode::Discard => 1,
+        StreamMode::Gather => 2,
     }
 }
 
-/// The mode other than `mode`.
-fn opposite(mode: StreamMode) -> StreamMode {
+/// The modes other than `mode`.
+fn others(mode: StreamMode) -> [StreamMode; 2] {
     match mode {
-        StreamMode::Execute => StreamMode::Discard,
-        StreamMode::Discard => StreamMode::Execute,
+        StreamMode::Execute => [StreamMode::Discard, StreamMode::Gather],
+        StreamMode::Discard => [StreamMode::Execute, StreamMode::Gather],
+        StreamMode::Gather => [StreamMode::Execute, StreamMode::Discard],
     }
 }
 
@@ -96,7 +101,7 @@ mod tests {
     fn setter() -> StreamModeSetter {
         StreamModeSetter {
             entries: Mutex::new(Vec::new()),
-            live_counts: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            live_counts: [const { AtomicUsize::new(0) }; 3],
             next_id: AtomicUsize::new(0),
         }
     }
@@ -142,12 +147,20 @@ mod tests {
     }
 
     #[test]
-    fn each_stream_mode_is_the_opposite_of_the_other() {
-        assert_eq!(opposite(StreamMode::Execute), StreamMode::Discard);
+    fn a_stream_gathers_whatever_the_default_while_an_override_says_so() {
+        let setter = setter();
+        setter.set(StreamMode::Gather, stream(0, 1));
+        for default in [StreamMode::Execute, StreamMode::Discard] {
+            assert_eq!(setter.mode(stream(0, 1), default), StreamMode::Gather);
+        }
     }
 
     #[test]
     fn each_stream_mode_has_a_slot_of_its_own() {
-        assert_ne!(slot(StreamMode::Execute), slot(StreamMode::Discard));
+        for mode in [StreamMode::Execute, StreamMode::Discard, StreamMode::Gather] {
+            for other in others(mode) {
+                assert_ne!(slot(mode), slot(other));
+            }
+        }
     }
 }

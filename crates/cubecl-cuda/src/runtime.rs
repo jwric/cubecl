@@ -511,6 +511,10 @@ impl DeviceService for CudaServer {
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities() as ServerUtilitiesHandle
     }
+
+    fn leaking(&mut self) {
+        self.close_gathered();
+    }
 }
 
 fn max_unit_register_count(arch_version: u32) -> u32 {

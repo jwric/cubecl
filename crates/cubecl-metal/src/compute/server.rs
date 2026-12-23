@@ -21,8 +21,9 @@ use cubecl_core::{
     MemoryConfiguration,
     prelude::*,
     server::{
-        BufferBinding, CopyDescriptor, Handle, IoError, KernelArguments, KernelResource,
-        ProfileError, ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CopyDescriptor, GatheredKernel, GatheredStep, Handle, IoError,
+        KernelArguments, KernelResource, ProfileError, ProfilingToken, ServerCommunication,
+        ServerError, ServerUtilities,
     },
 };
 use cubecl_environment::future::{self, DynFut};
@@ -91,6 +92,12 @@ impl MetalServer {
             timestamps: TimestampProfiler::default(),
             graphs: Captures::default(),
         }
+    }
+
+    /// Stops the threads compiling the kernels gathered here: none is in the driver once it
+    /// returns.
+    pub fn close_gathered(&mut self) {
+        self.context.close_gathered();
     }
 }
 
@@ -370,9 +377,13 @@ impl Server for MetalServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        if launch_mode == LaunchMode::Queue {
-            self.context.queue(kernel);
-            return;
+        match launch_mode {
+            LaunchMode::Queue => return self.context.queue(kernel),
+            LaunchMode::Gather => {
+                let logger = &self.utilities.logger;
+                return self.context.gather(kernel, stream_id, logger);
+            }
+            LaunchMode::Execute | LaunchMode::Compile | LaunchMode::Resolve => {}
         }
         let id = ArtifactId {
             kernel: kernel.id(),
@@ -465,6 +476,14 @@ impl Server for MetalServer {
 
     fn compile_queued(&mut self) {
         self.context.compile_queued(&self.utilities.logger);
+    }
+
+    fn take_gathered(&mut self, stream_id: StreamId) -> Vec<GatheredKernel> {
+        self.context.take_gathered(stream_id)
+    }
+
+    fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        self.context.advance_gathered(kernel)
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

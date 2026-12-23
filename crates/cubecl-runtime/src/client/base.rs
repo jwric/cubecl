@@ -4,6 +4,7 @@ use super::{
     capturer::{CaptureStage, GraphCapturer},
     collective_queuer::CollectiveQueuer,
     graph::Graph,
+    kernel_batch::KernelBatch,
     launcher::Launcher,
     memory_reporter::MemoryReporter,
     peer_binder::PeerBinder,
@@ -805,6 +806,22 @@ impl Client {
     /// launch measured.
     pub fn compile_queued(&self) {
         self.device.submit(move |server| server.compile_queued());
+    }
+
+    /// Runs `work` with the launches it issues on this client's stream discarded, and answers
+    /// what it returned with the kernels those launches would have compiled, which compile where
+    /// and when the caller says, beside whatever else the device runs.
+    ///
+    /// [`compile_queued`](Self::compile_queued) compiles together too, but on the device's own
+    /// thread, which every other launch then waits behind.
+    ///
+    /// # Assumptions
+    ///
+    /// - `work` launches on the calling thread or on the stream this client is pinned to, and
+    ///   nothing else launches on that stream meanwhile: its launches would be discarded too.
+    /// - `work` does not read what its launches write: none of them ran.
+    pub fn gather<R>(&self, work: impl FnOnce() -> R) -> (R, KernelBatch) {
+        KernelBatch::gathered(self, work)
     }
 
     /// Record `work` into a graph on this client's stream, and hand back the graph and what

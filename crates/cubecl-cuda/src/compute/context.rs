@@ -4,9 +4,11 @@ use crate::compute::events::{EventProfiler, driver_error, poisons_device};
 use crate::compute::modules::{CudaCompiledKernel, CudaModules};
 use crate::compute::storage::gpu::GpuResource;
 use crate::compute::stream::Stream;
+use cubecl_core::server::{GatheredKernel, GatheredStep};
 use cubecl_core::{ir::DeviceProperties, prelude::*};
 use cubecl_cpp::cuda::arch::CudaArchitecture;
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::stream::StreamId;
 use cubecl_server::command::CONNECT_ELEMENT_SIZE;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::kernel::CubeKernel;
@@ -120,6 +122,32 @@ impl CudaContext {
         self.kernels.enqueue(kernel, ());
     }
 
+    /// Gathers `kernel` for the batch `stream` gathers, to be compiled by the
+    /// threads that hold it.
+    pub fn gather_kernel(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        stream: StreamId,
+        logger: &Arc<ServerLogger>,
+    ) {
+        self.kernels.gather(kernel, (), stream, logger);
+    }
+
+    /// Takes the batch `stream` gathered.
+    pub fn take_gathered(&mut self, stream: StreamId) -> Vec<GatheredKernel> {
+        self.kernels.take_gathered(stream)
+    }
+
+    /// Takes a gathered `kernel` as far as the server alone can.
+    pub fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        self.kernels.advance_gathered(kernel)
+    }
+
+    /// Stops the threads compiling what was gathered here.
+    pub fn close_gathered(&mut self) {
+        self.kernels.close_gathered();
+    }
+
     pub fn execute_task(
         &mut self,
         stream: &mut Stream,
@@ -174,6 +202,8 @@ impl Drop for CudaContext {
     /// Destroys the profiler's events and stream before `retained` can release the context they
     /// live in.
     fn drop(&mut self) {
+        // A thread compiling for this context assembles on it.
+        self.kernels.close_gathered();
         self.profiler = EventProfiler::default();
     }
 }

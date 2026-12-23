@@ -19,9 +19,10 @@ use cubecl_core::{
     ir::MemoryDeviceProperties,
     prelude::*,
     server::{
-        BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, Handle, KernelArguments,
-        KernelResource, PeerAccess, PeerBinding, ProfileError, ProfilingToken, Reduction,
-        SendOutcome, SendReport, ServerCommunication, ServerError, ServerUtilities,
+        BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, GatheredKernel,
+        GatheredStep, Handle, KernelArguments, KernelResource, PeerAccess, PeerBinding,
+        ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport, ServerCommunication,
+        ServerError, ServerUtilities,
     },
 };
 use cubecl_environment::future;
@@ -198,9 +199,13 @@ impl Server for HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        if launch_mode == LaunchMode::Queue {
-            self.ctx.queue_kernel(kernel);
-            return;
+        match launch_mode {
+            LaunchMode::Queue => return self.ctx.queue_kernel(kernel),
+            LaunchMode::Gather => {
+                let logger = self.streams.logger();
+                return self.ctx.gather_kernel(kernel, stream_id, logger);
+            }
+            LaunchMode::Execute | LaunchMode::Compile | LaunchMode::Resolve => {}
         }
         let id = ArtifactId {
             kernel: kernel.id(),
@@ -307,6 +312,14 @@ impl Server for HipServer {
 
     fn compile_queued(&mut self) {
         self.ctx.compile_queued(self.streams.logger());
+    }
+
+    fn take_gathered(&mut self, stream_id: StreamId) -> Vec<GatheredKernel> {
+        self.ctx.take_gathered(stream_id)
+    }
+
+    fn advance_gathered(&mut self, kernel: &GatheredKernel) -> GatheredStep {
+        self.ctx.advance_gathered(kernel)
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -621,6 +634,14 @@ impl ServerCommunication for HipServer {
             Some(error) => self.fail_writing(stream, written, error),
             None => self.streams.written(written.iter()),
         }
+    }
+}
+
+impl HipServer {
+    /// Stops the threads compiling the kernels gathered here: none is in the driver once it
+    /// returns.
+    pub fn close_gathered(&mut self) {
+        self.ctx.close_gathered();
     }
 }
 
