@@ -3,7 +3,7 @@
 //! NVIDIA's Vulkan driver recompiles hot shaders on a thread of its own, some seconds and some
 //! hundred dispatches into a run. Its exit handlers free the compiler under that thread, which
 //! crashes a process that exits with its device open, now and then. A plain build can pass this
-//! test by luck; AddressSanitizer reports the use after free in a good part of the exits:
+//! test by luck; `AddressSanitizer` reports the use after free in a good part of the exits:
 //!
 //! ```sh
 //! RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo +nightly test --release \
@@ -25,7 +25,7 @@ const CHILD: &str = "CUBECL_WGPU_EXIT_TEARDOWN_CHILD";
 
 const TEST: &str = "a_process_exits_cleanly_while_the_driver_recompiles_its_kernels";
 
-/// Exits to check, enough for one to fail under AddressSanitizer if any would.
+/// Exits to check, enough for one to fail under `AddressSanitizer` if any would.
 const EXIT_COUNT: usize = 20;
 
 const VARIANT_COUNT: u32 = 4;
