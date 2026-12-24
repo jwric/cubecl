@@ -201,6 +201,67 @@ pub fn test_shr_unsigned_from_signed<R: Runtime>(client: Client) {
     }
 }
 
+/// `abs` of a scalar and of a vector in one kernel: one operation on two types.
+#[cube(launch)]
+pub fn kernel_abs_two_types(input: &[i32], vectors: &[Vector<i32, Const<4>>], output: &mut [i32]) {
+    if UNIT_POS == 0 {
+        output[0] = input[0].abs();
+        output[1] = vectors[0].abs().vector_sum();
+    }
+}
+
+pub fn test_abs_two_types<R: Runtime>(client: Client) {
+    let input = client.create_from_slice(i32::as_bytes(&[-3, 5, -7, 0]));
+    let output = client.create_from_slice(i32::as_bytes(&[UNWRITTEN as i32; 2]));
+    kernel_abs_two_types::launch(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_single(),
+        unsafe { BufferArg::from_raw_parts(input.clone(), 4) },
+        unsafe { BufferArg::from_raw_parts(input, 4) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), 2) },
+    );
+    let bytes = client.read_one(output).unwrap();
+    assert_eq!(i32::from_bytes(&bytes), [3, 15]);
+}
+
+/// Sums of vectors of two sizes in one kernel: one operation on two types.
+#[cube(launch)]
+pub fn kernel_vector_sum_two_types<N: Numeric>(
+    fours: &[Vector<N, Const<4>>],
+    twos: &[Vector<N, Const<2>>],
+    output: &mut [N],
+) {
+    if UNIT_POS == 0 {
+        output[0] = fours[0].vector_sum();
+        output[1] = twos[0].vector_sum();
+    }
+}
+
+fn vector_sum_two_types<N: Numeric + CubeElement + PartialEq>(client: Client) {
+    let [one, two, three, four, sum] = [1, 2, 3, 4, 10].map(N::from_int);
+    let input = client.create_from_slice(N::as_bytes(&[one, two, three, four]));
+    let output = client.create_from_slice(N::as_bytes(&[N::from_int(0); 2]));
+    kernel_vector_sum_two_types::launch::<N>(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_single(),
+        unsafe { BufferArg::from_raw_parts(input.clone(), 4) },
+        unsafe { BufferArg::from_raw_parts(input, 4) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), 2) },
+    );
+    let bytes = client.read_one(output).unwrap();
+    assert_eq!(N::from_bytes(&bytes), [sum, three]);
+}
+
+pub fn test_float_vector_sum_two_types<R: Runtime>(client: Client) {
+    vector_sum_two_types::<f32>(client);
+}
+
+pub fn test_integer_vector_sum_two_types<R: Runtime>(client: Client) {
+    vector_sum_two_types::<u32>(client);
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_numeric {
@@ -236,6 +297,24 @@ macro_rules! testgen_numeric {
         fn test_shr_unsigned_from_signed() {
             let client = TestRuntime::client(&Default::default());
             cubecl_core::runtime_tests::numeric::test_shr_unsigned_from_signed::<TestRuntime>(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_abs_two_types() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::numeric::test_abs_two_types::<TestRuntime>(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_float_vector_sum_two_types() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::numeric::test_float_vector_sum_two_types::<TestRuntime>(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_integer_vector_sum_two_types() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::numeric::test_integer_vector_sum_two_types::<TestRuntime>(client);
         }
     };
 }
