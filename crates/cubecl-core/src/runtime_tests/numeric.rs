@@ -1,4 +1,5 @@
 use crate::{self as cubecl};
+use alloc::{vec, vec::Vec};
 use cubecl::prelude::*;
 use cubecl_ir::{ElemType, FloatKind, IntKind, UIntKind, features::TypeUsage};
 use cubecl_runtime::runtime::Runtime;
@@ -301,6 +302,67 @@ pub fn test_widen_to_other_sign<R: Runtime>(client: Client) {
     assert_eq!(u64::from_bytes(&from_signed), [number as u64]);
 }
 
+/// The same bits as a signed and as an unsigned number, both of which become `T`s. The first number
+/// of a slice is cast to the other sign, the second one reinterpreted.
+#[cube(launch)]
+pub fn kernel_both_signs<T: Numeric, N: Size>(
+    unsigned: &[Vector<u32, N>],
+    signed: &[Vector<i32, N>],
+    output: &mut [Vector<T, N>],
+) {
+    if UNIT_POS == 0 {
+        let number = unsigned[0];
+        output[0] = Vector::cast_from(Vector::<i32, N>::cast_from(number));
+        output[1] = Vector::cast_from(number);
+        let number = signed[0];
+        output[2] = Vector::cast_from(Vector::<u32, N>::cast_from(number));
+        output[3] = Vector::cast_from(number);
+        let number = unsigned[1];
+        output[4] = Vector::cast_from(Vector::<i32, N>::reinterpret(number));
+        output[5] = Vector::cast_from(number);
+        let number = signed[1];
+        output[6] = Vector::cast_from(Vector::<u32, N>::reinterpret(number));
+        output[7] = Vector::cast_from(number);
+    }
+}
+
+fn both_signs<T: Numeric + CubeElement + PartialEq>(client: Client) {
+    let limit = -i64::from(i32::MIN);
+    let numbers = [-limit, limit, limit, -limit].map(T::from_int).repeat(2);
+    for lanes in [1, 4] {
+        let input = client.create_from_slice(i32::as_bytes(&vec![i32::MIN; 2 * lanes]));
+        let output = client.create_from_slice(T::as_bytes(&vec![T::from_int(0); 8 * lanes]));
+        kernel_both_signs::launch::<T>(
+            &client,
+            CubeCount::new_single(),
+            CubeDim::new_single(),
+            lanes,
+            unsafe { BufferArg::from_raw_parts(input.clone(), 2 * lanes) },
+            unsafe { BufferArg::from_raw_parts(input, 2 * lanes) },
+            unsafe { BufferArg::from_raw_parts(output.clone(), 8 * lanes) },
+        );
+        let bytes = client.read_one(output).unwrap();
+        let expected: Vec<T> = numbers.iter().flat_map(|n| vec![*n; lanes]).collect();
+        assert_eq!(T::from_bytes(&bytes), expected, "width={lanes}");
+    }
+}
+
+/// A cast between signed and unsigned leaves the bits alone, but not what the number is.
+pub fn test_float_from_both_signs<R: Runtime>(client: Client) {
+    both_signs::<f32>(client);
+}
+
+/// The same for a wider integer, which extends the number by its sign or by zeros.
+pub fn test_wider_integer_from_both_signs<R: Runtime>(client: Client) {
+    if !client
+        .properties()
+        .supports_type(ElemType::Int(IntKind::I64))
+    {
+        return;
+    }
+    both_signs::<i64>(client);
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_numeric {
@@ -342,6 +404,20 @@ macro_rules! testgen_numeric {
         fn test_widen_to_other_sign() {
             let client = TestRuntime::client(&Default::default());
             cubecl_core::runtime_tests::numeric::test_widen_to_other_sign::<TestRuntime>(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_float_from_both_signs() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::numeric::test_float_from_both_signs::<TestRuntime>(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_wider_integer_from_both_signs() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::numeric::test_wider_integer_from_both_signs::<TestRuntime>(
+                client,
+            );
         }
 
         #[$crate::runtime_tests::test_log::test]
