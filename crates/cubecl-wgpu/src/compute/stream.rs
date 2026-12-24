@@ -429,16 +429,9 @@ impl WgpuStream {
         }
 
         // Flush all commands to the queue, so GPU gets started on copying to the
-        // staging buffer. This is also where accumulated stream errors resurface:
-        // a kernel that failed at launch (e.g. a compilation error) never wrote
-        // the buffers this read is about to return, so returning bytes instead of
-        // the error would silently hand back stale memory.
+        // staging buffer. A poisoned device completes the copy as if it ran, so
+        // the flush's error is returned instead.
         if let Err(err) = self.flush(stream_id) {
-            return Box::pin(async move { Err(err) });
-        }
-        // A poisoned device completes the copy as if it ran.
-        // Return the poisoning instead.
-        if let Err(err) = self.poison.check() {
             return Box::pin(async move { Err(err) });
         }
 
@@ -856,9 +849,13 @@ impl WgpuStream {
     /// A launch failure is not the flush's to report: it lives on the buffers
     /// the launch left unwritten, and surfaces on any read, sync or check of
     /// them.
+    ///
+    /// # Errors
+    ///
+    /// When the device is lost.
     pub fn flush(&mut self, _owner: StreamId) -> Result<(), ServerError> {
         self.submit();
-        Ok(())
+        self.poison.check()
     }
 
     fn submit_tasks(&mut self) {

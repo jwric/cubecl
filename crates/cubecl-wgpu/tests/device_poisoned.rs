@@ -5,7 +5,7 @@
 //! timeout, a GPU that went away. `Device::destroy` loses it on purpose through
 //! the same path, and the device-lost callback fires just as it would then.
 //!
-//! Every sync point and host memory import after that must fail and say the device
+//! Every sync point, flush and host memory import after that must fail and say the device
 //! is poisoned, never panic.
 
 use cubecl_common::bytes::Bytes;
@@ -53,12 +53,20 @@ fn a_poisoned_device_surfaces_at_every_sync_point_and_import() {
     // is empty: wait for it, so the sync points below see the poisoning.
     let _ = wgpu_device.poll(wgpu::PollType::wait_indefinitely());
 
+    // First, before anything else hears of the loss: a caller that hands its buffers to someone
+    // else on the same device, to draw them on a window say, flushes and never reads or syncs.
+    let after = client.empty(size);
+    launch_fill(&after);
+    let flush = client.flush();
+    eprintln!("flush after the poisoning: {flush:?}");
+    let flush = flush.expect_err("a flush on a poisoned device must fail");
+    assert!(flush.is_device_poisoned(), "got: {flush}");
+
     let sync = cubecl_environment::future::block_on(client.sync());
     eprintln!("sync after the poisoning: {sync:?}");
     let sync = sync.expect_err("a sync on a poisoned device must fail");
     assert!(sync.is_device_poisoned(), "got: {sync}");
 
-    let after = client.empty(size);
     launch_fill(&after);
     let read = client.read_one(after);
     eprintln!("read after the poisoning: {read:?}");
