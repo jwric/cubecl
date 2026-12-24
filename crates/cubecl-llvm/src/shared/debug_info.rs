@@ -144,10 +144,10 @@ mod tests {
     }
 
     /// The lowering passes keep the location of each op that comes from source: each float op,
-    /// store and call. The entry ABI adds the loops over the units, which have no source and get
-    /// line 0 in the DWARF. Each statement keeps its own line: `KeepLocation` gives a rewritten op
-    /// the location of the op it replaces, where the fallback pass alone would give the location
-    /// of the op before it.
+    /// store and call. The entry ABI adds the loops over the cubes and the units, whose arithmetic
+    /// and its intrinsics have no source and get line 0 in the DWARF. Each statement keeps its own
+    /// line: `KeepLocation` gives a rewritten op the location of the op it replaces, where the
+    /// fallback pass alone would give the location of the op before it.
     #[test]
     fn lowering_keeps_source_locations() {
         let lowered = lowered(&nested_calls_kernel(DebugInfo::LineTables));
@@ -157,7 +157,7 @@ mod tests {
             .map(|op| (Operation::get_opid(op, ctx).to_string(), op))
             .filter(|(name, op)| {
                 let from_source = name == "llvm.store"
-                    || name.starts_with("llvm.call")
+                    || name == "llvm.call"
                     || (name.starts_with("llvm.f")
                         && !["llvm.func", "llvm.fence"].contains(&name.as_str()));
                 from_source && op.deref(ctx).loc().is_unknown()

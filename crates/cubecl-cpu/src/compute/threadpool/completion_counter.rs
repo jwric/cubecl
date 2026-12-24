@@ -8,13 +8,13 @@ use std::{
 
 use crossbeam_utils::CachePadded;
 
-/// The units a stream's launches have completed, and the client parked until they reach a step.
+/// The launches a stream has completed, and the client parked until they reach a step.
 ///
 /// A waiting client parks instead of polling: it is not pinned, so a poll lands on the SMT
-/// sibling of a busy worker and takes half of that core from the unit the launch waits for.
+/// sibling of a busy worker and takes half of that core from the part the launch waits for.
 pub struct CompletionCounter {
     completed: CachePadded<AtomicU64>,
-    /// The step the parked client waits for. Zero matches no unit, as the count is at least one
+    /// The step the parked client waits for. Zero matches no launch, as the count is at least one
     /// after any completion, and a passed step never matches again since the count only grows.
     awaited: AtomicU64,
     waiter: Mutex<Option<Thread>>,
@@ -35,14 +35,14 @@ impl Default for CompletionCounter {
 const SPINS_BEFORE_PARK: u32 = 1_000;
 
 impl CompletionCounter {
-    /// The units completed so far, ordered after their writes.
+    /// The launches completed so far, ordered after their writes.
     pub fn completed(&self) -> u64 {
         self.completed.load(Ordering::Acquire)
     }
 
-    /// Records one completed unit, waking the client only if it waits for this exact step.
-    pub fn complete_unit(&self) {
-        // SeqCst pairs with `wait_until`: either the client sees this unit, or this unit sees
+    /// Records one completed launch, waking the client only if it waits for this exact step.
+    pub fn complete_launch(&self) {
+        // SeqCst pairs with `wait_until`: either the client sees this launch, or this launch sees
         // the step the client registered.
         let completed = self.completed.fetch_add(1, Ordering::SeqCst) + 1;
         if completed == self.awaited.load(Ordering::SeqCst)
@@ -52,7 +52,7 @@ impl CompletionCounter {
         }
     }
 
-    /// Blocks until `step` units have completed.
+    /// Blocks until `step` launches have completed.
     ///
     /// One client waits at a time, which `LaunchProgress::wait` guarantees by taking `&mut self`.
     pub fn wait_until(&self, step: u64) {
@@ -71,7 +71,7 @@ impl CompletionCounter {
     }
 }
 
-/// A stream's side of a [`CompletionCounter`]: the units it has issued, and the one waiter.
+/// A stream's side of a [`CompletionCounter`]: the launches it has issued, and the one waiter.
 ///
 /// Waiting takes `&mut self`, so the counter never has two clients parked at once.
 #[derive(Default)]
@@ -81,20 +81,20 @@ pub struct LaunchProgress {
 }
 
 impl LaunchProgress {
-    /// Counts `units` as issued and returns the completed count before them, which their tasks
-    /// wait for before running.
-    pub fn issue(&mut self, units: u64) -> u64 {
-        let first = self.issued;
-        self.issued += units;
-        first
+    /// Counts a launch as issued and returns how many were before it, which must complete before its
+    /// tasks run.
+    pub fn issue(&mut self) -> u64 {
+        let before = self.issued;
+        self.issued += 1;
+        before
     }
 
-    /// The counter the issued tasks complete their units on.
+    /// The counter the issued launches complete on.
     pub fn counter(&self) -> &Arc<CompletionCounter> {
         &self.counter
     }
 
-    /// Blocks until every issued unit has completed.
+    /// Blocks until every issued launch has completed.
     pub fn wait(&mut self) {
         self.counter.wait_until(self.issued);
     }
@@ -109,23 +109,23 @@ mod tests {
     const PARK_DELAY: Duration = Duration::from_millis(50);
 
     #[test]
-    fn a_waiter_parked_before_the_last_unit_wakes() {
+    fn a_waiter_parked_before_the_last_launch_wakes() {
         let counter = Arc::new(CompletionCounter::default());
         let waiter = thread::spawn({
             let counter = counter.clone();
             move || counter.wait_until(2)
         });
-        counter.complete_unit();
+        counter.complete_launch();
         thread::sleep(PARK_DELAY);
-        counter.complete_unit();
+        counter.complete_launch();
         waiter.join().unwrap();
     }
 
     #[test]
-    fn a_waiter_arriving_after_the_last_unit_returns_at_once() {
+    fn a_waiter_arriving_after_the_last_launch_returns_at_once() {
         let counter = CompletionCounter::default();
-        counter.complete_unit();
-        counter.complete_unit();
+        counter.complete_launch();
+        counter.complete_launch();
         counter.wait_until(2);
         counter.wait_until(0);
     }
@@ -137,12 +137,12 @@ mod tests {
             let counter = counter.clone();
             move || counter.wait_until(2)
         });
-        counter.complete_unit();
+        counter.complete_launch();
         thread::sleep(PARK_DELAY);
         waiter.thread().unpark();
         thread::sleep(PARK_DELAY);
         assert!(!waiter.is_finished());
-        counter.complete_unit();
+        counter.complete_launch();
         waiter.join().unwrap();
     }
 
@@ -155,25 +155,25 @@ mod tests {
                 move || counter.wait_until(step)
             });
             thread::sleep(PARK_DELAY);
-            counter.complete_unit();
+            counter.complete_launch();
             waiter.join().unwrap();
         }
     }
 
     #[test]
     fn racing_waits_never_lose_a_wakeup() {
-        const UNITS: u64 = 10_000;
+        const LAUNCHES: u64 = 10_000;
         let counter = Arc::new(CompletionCounter::default());
         let producer = thread::spawn({
             let counter = counter.clone();
             move || {
-                for _ in 0..UNITS {
-                    counter.complete_unit();
+                for _ in 0..LAUNCHES {
+                    counter.complete_launch();
                 }
             }
         });
         // Each wait is bounded by the producer, so a lost wakeup hangs the join below.
-        for step in 1..=UNITS {
+        for step in 1..=LAUNCHES {
             counter.wait_until(step);
         }
         producer.join().unwrap();

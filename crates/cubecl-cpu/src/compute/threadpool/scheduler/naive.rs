@@ -28,6 +28,11 @@ impl NaiveScheduler {
         Self { tx }
     }
 
+    /// The cores the workers are spread over, one worker on each.
+    pub fn core_count(&self) -> usize {
+        self.tx.len()
+    }
+
     pub fn send(&mut self, index: usize, task: ComputeTask) {
         let _ = self.tx[index].send(task);
     }

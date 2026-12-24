@@ -13,7 +13,7 @@ pub mod shared;
 pub mod target;
 
 pub use cpu::host_cpu_target;
-pub use cpu::jit::data::{PlironData, SharedData};
+pub use cpu::jit::data::{KernelPart, PlironData, SharedData};
 pub use cpu::jit::engine::{KernelRequirements, PlironEngine};
 pub use cpu::shared_memory::{SharedMemories, SharedMemoryBlock};
 #[cfg(feature = "amdgpu")]

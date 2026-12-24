@@ -6,19 +6,21 @@ use cubecl_server::{
 };
 use std::sync::{Arc, OnceLock};
 
-use cubecl_llvm::{PlironData, PlironEngine, SharedMemories};
+use cubecl_llvm::{KernelRequirements, PlironData, PlironEngine, SharedMemories};
 
 use crate::compute::{
     schedule::BindingsResource,
     threadpool::{
         completion_counter::LaunchProgress,
-        compute_task::ComputeTask,
+        compute_task::{ComputeTask, Launch},
+        part_dealer::PartDealer,
         scheduler::{Scheduler, SchedulerVariant},
     },
 };
 
 pub mod completion_counter;
 pub mod compute_task;
+pub mod part_dealer;
 pub mod scheduler;
 
 trait ThreadTask {
@@ -77,7 +79,7 @@ impl Threadpool {
 
         // SAFETY: `keepalive` owns every `ManagedResource` referenced by `buffer_ptrs`, and
         // shared-memory launches drained the stream before reserving from `memory`.
-        unsafe { self.dispatch(&pliron_engine, &base_data, cube_dim, progress) };
+        unsafe { self.dispatch(&pliron_engine, base_data, cube_dim, progress) };
     }
 }
 
@@ -88,52 +90,53 @@ impl Threadpool {
         Self { scheduler }
     }
 
-    /// Dispatches a pre-built launch across `cube_dim` units ordered on `progress`.
+    /// Dispatches a pre-built launch ordered on `progress`, cut into the parts its tasks run.
     ///
     /// # Guarantees
     ///
-    /// Ensures at least `cube_dim.num_elems()` worker threads when `pliron_engine` requires
-    /// cube-wide parallelism, and orders all dispatched units after prior work on `progress`.
+    /// Orders the launch after prior work on `progress`. When `pliron_engine` requires cube-wide
+    /// parallelism, it has a task for every unit of a cube, and every task a worker of its own.
     ///
     /// # Safety
     ///
     /// Every pointer in `base_data.shared.buffer_ptrs` must remain valid and free of unsynchronized
-    /// aliasing until `progress` completes all units issued by this call.
+    /// aliasing until `progress` completes the launch.
     pub(crate) unsafe fn dispatch(
         &mut self,
         pliron_engine: &PlironEngine,
-        base_data: &PlironData,
+        base_data: PlironData,
         cube_dim: CubeDim,
         progress: &mut LaunchProgress,
     ) {
+        let cubes = base_data.cube_count.into_iter().map(u64::from).product();
+        if cubes == 0 {
+            return;
+        }
+
+        let parts = match runs_units_apart(pliron_engine.requirements()) {
+            true => PartDealer::per_unit(cubes, cube_dim),
+            false => PartDealer::even(cubes, cube_dim, self.scheduler.core_count() as u32),
+        };
         // A cube barrier only completes if every unit of the cube is running, so such a kernel
         // needs as many workers as the cube has units.
-        if pliron_engine.requirements().needs_parallelism {
-            self.scheduler.ensure_workers(cube_dim.num_elems() as usize);
-        }
+        let tasks = parts.task_count() as usize;
+        self.scheduler.ensure_workers(tasks);
 
-        let next_counter_step = progress.issue(cube_dim.num_elems() as u64);
-        let mut i = 0;
-        for unit_pos_x in 0..cube_dim.x {
-            for unit_pos_y in 0..cube_dim.y {
-                for unit_pos_z in 0..cube_dim.z {
-                    let pliron_engine = pliron_engine.clone();
-                    let mut pliron_data = base_data.clone();
-                    pliron_data.set_unit_pos([unit_pos_x, unit_pos_y, unit_pos_z]);
-
-                    let completion = Arc::clone(progress.counter());
-                    let compute_task = ComputeTask {
-                        pliron_engine,
-                        pliron_data: Some(pliron_data),
-                        next_counter_step,
-                        completion,
-                    };
-                    self.scheduler.send(i, compute_task);
-                    i += 1;
-                }
-            }
-        }
+        let launch = Arc::new(Launch::new(
+            pliron_engine.clone(),
+            base_data,
+            parts,
+            progress.issue(),
+            Arc::clone(progress.counter()),
+        ));
+        self.scheduler.send(vec![ComputeTask(launch); tasks]);
     }
+}
+
+/// Whether each unit goes through the cubes on its own: the units of a cube wait for each other,
+/// or the cubes use the same shared memory one after the other.
+fn runs_units_apart(requirements: &KernelRequirements) -> bool {
+    requirements.needs_parallelism || !requirements.shared_memories.blocks.is_empty()
 }
 
 /// Reserves the shared memory of a launch out of the stream's dedicated pool, and writes each

@@ -55,29 +55,38 @@ impl DispatcherScheduler {
         }
     }
 
-    pub fn send(&mut self, index: usize, task: ComputeTask) {
-        let target = if task.pliron_engine.requirements().needs_parallelism {
-            // Barrier kernels need one dedicated worker per unit; the caller
-            // grew the pool via `ensure_workers` so `index` is in range.
-            index
-        } else {
-            // Independent units load-balance onto the least-loaded worker. The
-            // incoming `index` is a unit position that can exceed the worker
-            // count, so never use it directly here.
-            let mut best = 0;
-            let mut min_value = self.lens[0].load(atomic::Ordering::Relaxed);
-            for (i, len) in self.lens.iter().enumerate().skip(1) {
-                let len = len.load(atomic::Ordering::Relaxed);
-                if len < min_value {
-                    best = i;
-                    min_value = len;
-                }
-            }
-            best
-        };
-        let _ = self.tx[target].send(task);
-        self.lens[target].fetch_add(1, atomic::Ordering::Relaxed);
+    /// The cores the workers are spread over, however many workers there are.
+    pub fn core_count(&self) -> usize {
+        self.cores.len()
     }
+
+    /// Sends each task of a launch to a worker of its own.
+    ///
+    /// # Assumptions
+    ///
+    /// There are as many workers as tasks ([`Self::ensure_workers`]), and as many cores when the
+    /// kernel needs no parallelism.
+    pub fn send(&mut self, tasks: Vec<ComputeTask>) {
+        let needs_parallelism = tasks.first().is_some_and(|task| task.0.needs_parallelism());
+        let workers = if needs_parallelism {
+            (0..tasks.len()).collect()
+        } else {
+            // The first workers have a core each. The launches of other streams may keep some busy.
+            let loads = self.lens[..self.cores.len()].iter();
+            least_loaded(loads.map(|len| len.load(atomic::Ordering::Relaxed)))
+        };
+        for (worker, task) in workers.into_iter().zip(tasks) {
+            let _ = self.tx[worker].send(task);
+            self.lens[worker].fetch_add(1, atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The workers that have the loads `loads`, the least loaded first.
+fn least_loaded(loads: impl Iterator<Item = usize>) -> Vec<usize> {
+    let mut workers: Vec<_> = loads.enumerate().collect();
+    workers.sort_by_key(|(_, load)| *load);
+    workers.into_iter().map(|(worker, _)| worker).collect()
 }
 
 pub struct DispatcherWorker {
@@ -156,5 +165,16 @@ impl Worker for DispatcherWorker {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::least_loaded;
+
+    #[test]
+    fn every_worker_comes_once_the_least_loaded_first() {
+        assert_eq!(least_loaded([0, 0, 1, 1].into_iter()), [0, 1, 2, 3]);
+        assert_eq!(least_loaded([2, 1, 0, 1].into_iter()), [2, 1, 3, 0]);
     }
 }

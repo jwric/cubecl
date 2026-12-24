@@ -430,14 +430,14 @@ impl CpuStream {
         unsafe {
             self.threadpool.lock().dispatch(
                 &kernel.pliron_engine,
-                &kernel.data,
+                kernel.data.clone(),
                 kernel.cube_dim,
                 &mut self.progress,
             );
         }
     }
 
-    /// Refreshes `kernel.data.builtins` from a dynamic count buffer, returning `false` when the
+    /// Refreshes `kernel.data.cube_count` from a dynamic count buffer, returning `false` when the
     /// grid is empty and the dispatch should be skipped.
     fn refresh_dynamic_count(&mut self, kernel: &mut ReplayKernel) -> bool {
         let RecordedCount::Dynamic(resource) = &kernel.count else {
@@ -446,9 +446,7 @@ impl CpuStream {
         self.submit();
         let dims = decode_cube_count(resource.read())
             .expect("a recorded dynamic cube count should span at least 12 bytes");
-        kernel.data.builtins[0] = dims[0];
-        kernel.data.builtins[1] = dims[1];
-        kernel.data.builtins[2] = dims[2];
+        kernel.data.cube_count = dims;
         dims[0] != 0 && dims[1] != 0 && dims[2] != 0
     }
 

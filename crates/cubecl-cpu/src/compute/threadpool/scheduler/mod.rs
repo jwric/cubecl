@@ -52,11 +52,29 @@ impl Scheduler {
         }
     }
 
-    pub fn send(&mut self, index: usize, task: ComputeTask) {
+    /// Sends the tasks of a launch to the workers.
+    pub fn send(&mut self, tasks: Vec<ComputeTask>) {
         match self {
-            Scheduler::Naive(naive) => naive.send(index, task),
-            Scheduler::Aside(aside) => aside.send(index, task),
-            Scheduler::Dispatcher(dispatcher) => dispatcher.send(index, task),
+            Scheduler::Naive(naive) => {
+                for (index, task) in tasks.into_iter().enumerate() {
+                    naive.send(index, task);
+                }
+            }
+            Scheduler::Aside(aside) => {
+                for (index, task) in tasks.into_iter().enumerate() {
+                    aside.send(index, task);
+                }
+            }
+            Scheduler::Dispatcher(dispatcher) => dispatcher.send(tasks),
+        }
+    }
+
+    /// The cores the workers are spread over, however many workers there are.
+    pub fn core_count(&self) -> usize {
+        match self {
+            Scheduler::Naive(naive) => naive.core_count(),
+            Scheduler::Aside(aside) => aside.core_count(),
+            Scheduler::Dispatcher(dispatcher) => dispatcher.core_count(),
         }
     }
 

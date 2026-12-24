@@ -437,7 +437,11 @@ pub(crate) fn lower_cpu(
         && (uses_cube_barrier(&ctx, module_op) || declares_shared_memory(&ctx, module_op));
     let shared_memories = Rc::new(RefCell::new(SharedMemories::default()));
 
-    let lowering = CpuLowering::new(shared_memories.clone(), options.f16_evaluation);
+    let lowering = CpuLowering::new(
+        shared_memories.clone(),
+        options.f16_evaluation,
+        needs_parallelism,
+    );
     let Lowered { io, .. } = lower(&mut ctx, &ir, &lowering)?;
 
     let requirements = KernelRequirements {

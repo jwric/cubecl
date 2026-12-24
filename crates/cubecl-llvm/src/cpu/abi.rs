@@ -75,23 +75,28 @@ impl EntryArgLayout for TableArgs {
 pub struct CpuLowering {
     shared_memories: Rc<RefCell<SharedMemories>>,
     f16_evaluation: F16Evaluation,
+    needs_parallelism: bool,
 }
 
 impl CpuLowering {
     pub fn new(
         shared_memories: Rc<RefCell<SharedMemories>>,
         f16_evaluation: F16Evaluation,
+        needs_parallelism: bool,
     ) -> Self {
         Self {
             shared_memories,
             f16_evaluation,
+            needs_parallelism,
         }
     }
 }
 
 impl TargetLowering for CpuLowering {
     fn prologue(&self, passes: &mut OpPass<FuncOp, Passes>) {
-        passes.add_pass(InsertConstantEmulationPass);
+        passes.add_pass(InsertConstantEmulationPass {
+            needs_parallelism: self.needs_parallelism,
+        });
     }
 
     /// F16 evaluation follows FMA contraction.

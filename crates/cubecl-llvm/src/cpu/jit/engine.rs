@@ -1,5 +1,5 @@
 use super::{
-    data::PlironData,
+    data::{KernelPart, PlironData},
     lljit::Jit,
     symbols::{JitSymbols, write_perf_map},
 };
@@ -22,9 +22,10 @@ use std::{
     sync::{Arc, Mutex, Once},
 };
 
-/// Kernel ABI: buffer pointers, cube count x/y/z, unit position x/y/z,
-/// barrier state, metadata.
-type KernelFn = extern "C" fn(*mut *mut c_void, u32, u32, u32, u32, u32, u32, *mut u32, *mut u64);
+/// Kernel ABI: buffer pointers, cube count x/y/z, start and end of the cubes, start and end of the
+/// units, barrier state, metadata.
+type KernelFn =
+    extern "C" fn(*mut *mut c_void, u32, u32, u32, u64, u64, u32, u32, *mut u32, *mut u64);
 
 /// Resources and scheduling required for a launch.
 #[derive(Clone, Debug, Default)]
@@ -206,19 +207,22 @@ impl PlironEngine {
         &self.0.io
     }
 
-    pub fn run_kernel(&self, data: &mut PlironData) {
-        let b = data.builtins;
+    /// Runs `part` of the launch `data` belongs to.
+    pub fn run_kernel(&self, data: &PlironData, part: KernelPart) {
+        let [count_x, count_y, count_z] = data.cube_count;
+        let KernelPart { cubes, units } = part;
         let buffer_ptrs = data.shared.buffer_ptrs.as_ptr() as *mut *mut c_void;
         let metadata = data.shared.metadata.as_ptr() as *mut u64;
         let sync_cube_state = data.shared.sync_cube_state.as_ptr() as *mut u32;
         (self.0.func)(
             buffer_ptrs,
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
+            count_x,
+            count_y,
+            count_z,
+            cubes.start,
+            cubes.end,
+            units.start,
+            units.end,
             sync_cube_state,
             metadata,
         );
